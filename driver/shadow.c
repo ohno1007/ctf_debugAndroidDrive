@@ -102,6 +102,7 @@ struct shadow_bp {
 	struct ctfdbg_bp info;
 	u64 serial;			/* 全局唯一，供遍历时续接 */
 	int slot;			/* 预留的槽位，-1 为无 */
+	atomic_t skipped;
 	bool dead;
 };
 
@@ -664,7 +665,8 @@ static void report_hits(unsigned long pc, struct pt_regs *regs)
 		if (!next)
 			return;
 		last = next->serial;
-		bp_report(next->s, &next->info, pc, &next->dead, regs);
+		if (bp_filter(&next->info, &next->skipped, regs))
+			bp_report(next->s, &next->info, pc, &next->dead, regs);
 		kref_put(&next->ref, shadow_bp_free);
 	}
 }
@@ -688,8 +690,9 @@ static void report_watches(struct deferred *d, struct pt_regs *regs)
 		spin_unlock(&sh_lock);
 		if (!found)
 			continue;
-		bp_report(found->s, &found->info, d->watch[i].addr,
-			  &found->dead, regs);
+		if (bp_filter(&found->info, &found->skipped, regs))
+			bp_report(found->s, &found->info, d->watch[i].addr,
+				  &found->dead, regs);
 		kref_put(&found->ref, shadow_bp_free);
 	}
 }

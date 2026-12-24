@@ -29,27 +29,87 @@ void bp_work_end(void)
 	atomic_dec(&inflight);
 }
 
+/* 条件是否成立。skipped 是该断点已被 skip 吃掉的命中数 */
+bool bp_filter(const struct ctfdbg_bp *bp, atomic_t *skipped,
+	       struct pt_regs *regs)
+{
+	u32 i;
+
+	if (bp->tid && bp->tid != task_pid_nr(current))
+		return false;
+	for (i = 0; i < bp->ncond; i++) {
+		const struct ctfdbg_cond *c = &bp->cond[i];
+		u64 v = c->reg < 31 ? regs->regs[c->reg] :
+			c->reg == CTFDBG_REG_SP ? regs->sp : regs->pc;
+		bool ok;
+
+		switch (c->op) {
+		case CTFDBG_CMP_EQ: ok = v == c->value; break;
+		case CTFDBG_CMP_NE: ok = v != c->value; break;
+		case CTFDBG_CMP_LT: ok = v < c->value; break;
+		case CTFDBG_CMP_LE: ok = v <= c->value; break;
+		case CTFDBG_CMP_GT: ok = v > c->value; break;
+		case CTFDBG_CMP_GE: ok = v >= c->value; break;
+		default: ok = v & c->value; break;
+		}
+		if (!ok)
+			return false;
+	}
+	return !bp->skip || !atomic_add_unless(skipped, 1, bp->skip);
+}
+
+/* 按要求读内存和调用栈。读不到就留空 */
+static void capture(const struct ctfdbg_bp *bp, struct pt_regs *regs,
+		    struct ctfdbg_event *ev)
+{
+	u64 fp = regs->regs[29], frame[2];
+	int i;
+
+	for (i = 0; i < CTFDBG_MAX_CAP; i++) {
+		const struct ctfdbg_capture *c = &bp->cap[i];
+
+		if (!c->len)
+			continue;
+		ev->cap[i].addr = (c->reg == CTFDBG_REG_SP ? regs->sp :
+				   regs->regs[c->reg]) + c->offset;
+		if (!copy_from_user(ev->cap[i].data,
+				    (void __user *)ev->cap[i].addr, c->len))
+			ev->cap[i].len = c->len;
+	}
+	if (!(bp->flags & CTFDBG_BPF_BACKTRACE))
+		return;
+	ev->bt[ev->bt_len++] = regs->regs[30] & (TASK_SIZE_64 - 1);
+	while (ev->bt_len < CTFDBG_BT_MAX && fp && !(fp & 7) &&
+	       !copy_from_user(frame, (void __user *)fp, sizeof(frame))) {
+		ev->bt[ev->bt_len++] = frame[1] & (TASK_SIZE_64 - 1);
+		if (frame[0] <= fp)
+			break;		/* 栈帧必须向高地址走 */
+		fp = frame[0];
+	}
+}
+
 /* 在命中线程的上下文中发布事件；带 STOP 标志时停到 CONT、断点移除或被杀 */
 void bp_report(struct session *s, const struct ctfdbg_bp *bp, u64 hit_addr,
 	       const bool *dead, struct pt_regs *regs)
 {
 	struct waiter w = { .tid = task_pid_nr(current) };
-	struct ctfdbg_event ev = {
-		.time_ns = ktime_get_ns(),
-		.hit_addr = hit_addr,
-		.sp = regs->sp,
-		.pc = regs->pc,
-		.pstate = regs->pstate,
-		.bp_id = bp->id,
-		.type = bp->type,
-		.tgid = task_tgid_nr(current),
-		.tid = w.tid,
-		.stopped = !!(bp->flags & CTFDBG_BPF_STOP),
-	};
+	struct ctfdbg_event ev;
 
+	memset(&ev, 0, sizeof(ev));	/* 会原样映射给用户态，不能留下栈上的内容 */
+	ev.time_ns = ktime_get_ns();
+	ev.hit_addr = hit_addr;
+	ev.sp = regs->sp;
+	ev.pc = regs->pc;
+	ev.pstate = regs->pstate;
+	ev.bp_id = bp->id;
+	ev.type = bp->type;
+	ev.tgid = task_tgid_nr(current);
+	ev.tid = w.tid;
+	ev.stopped = !!(bp->flags & CTFDBG_BPF_STOP);
 	memcpy(ev.regs, regs->regs, sizeof(ev.regs));
 	memcpy(ev.comm, current->comm, sizeof(ev.comm));
 	ev.comm[sizeof(ev.comm) - 1] = 0;
+	capture(bp, regs, &ev);
 
 	if (!ev.stopped) {
 		session_push(s, &ev);
@@ -82,8 +142,20 @@ void bp_drain(void)
 /* 检查参数，并去掉地址上的标签 */
 static int check_args(struct ctfdbg_bp *a)
 {
-	if (a->flags & ~(CTFDBG_BPF_STOP | CTFDBG_BPF_SHADOW))
+	u32 i;
+
+	if ((a->flags & ~(CTFDBG_BPF_STOP | CTFDBG_BPF_SHADOW |
+			  CTFDBG_BPF_BACKTRACE)) ||
+	    a->ncond > CTFDBG_MAX_COND || a->tid < 0)
 		return -EINVAL;
+	for (i = 0; i < a->ncond; i++)
+		if (a->cond[i].reg > CTFDBG_REG_PC ||
+		    a->cond[i].op > CTFDBG_CMP_AND)
+			return -EINVAL;
+	for (i = 0; i < CTFDBG_MAX_CAP; i++)
+		if (a->cap[i].reg > CTFDBG_REG_SP ||
+		    a->cap[i].len > CTFDBG_CAP_LEN)
+			return -EINVAL;
 	a->addr = untagged_addr(a->addr);
 	if (a->addr >= TASK_SIZE_64)
 		return -EINVAL;		/* 只允许用户态地址 */
@@ -122,7 +194,6 @@ int bp_add(struct session *s, struct ctfdbg_bp *a)
 #endif
 	mutex_lock(&s->lock);
 	a->id = s->next_id + 1;
-	a->reserved = 0;
 	ret = shadow_add(s, a, mm);
 	if (!ret)
 		s->next_id++;

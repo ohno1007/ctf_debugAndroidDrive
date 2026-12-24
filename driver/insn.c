@@ -98,14 +98,116 @@ static void set_reg_sp(struct pt_regs *regs, u32 n, u64 val)
 		regs->regs[n] = val;
 }
 
+static u64 ones(unsigned int n)
+{
+	return n >= 64 ? ~0ULL : (1ULL << n) - 1;
+}
+
+static u64 ror(u64 v, unsigned int n, unsigned int size)
+{
+	v &= ones(size);
+	n %= size;
+	return n ? ((v >> n) | (v << (size - n))) & ones(size) : v;
+}
+
+static u64 replicate(u64 v, unsigned int esize)
+{
+	u64 r = 0;
+	unsigned int i;
+
+	for (i = 0; i < 64; i += esize)
+		r |= v << i;
+	return r;
+}
+
+/* 手册中的 DecodeBitMasks()。编码无效时返回 false */
+static bool bitmasks(u32 n, u32 imms, u32 immr, bool imm, u64 *wmask, u64 *tmask)
+{
+	int len = fls((n << 6) | (~imms & 0x3f)) - 1;
+	u32 levels, s, r, esize;
+
+	if (len < 1)
+		return false;
+	levels = (1 << len) - 1;
+	if (imm && (imms & levels) == levels)
+		return false;
+	s = imms & levels;
+	r = immr & levels;
+	esize = 1 << len;
+	*wmask = replicate(ror(ones(s + 1), r, esize), esize);
+	*tmask = replicate(ones(((s - r) & levels) + 1), esize);
+	return true;
+}
+
+static void set_nzcv(struct pt_regs *regs, bool n, bool z, bool c, bool v)
+{
+	regs->pstate &= ~(PSR_N_BIT | PSR_Z_BIT | PSR_C_BIT | PSR_V_BIT);
+	regs->pstate |= (n ? PSR_N_BIT : 0) | (z ? PSR_Z_BIT : 0) |
+			(c ? PSR_C_BIT : 0) | (v ? PSR_V_BIT : 0);
+}
+
+/* 手册中的 AddWithCarry() */
+static u64 add_carry(struct pt_regs *regs, u64 x, u64 y, bool carry, bool sf,
+		     bool setflags)
+{
+	unsigned int size = sf ? 64 : 32;
+	u64 m = ones(size), r;
+	bool c;
+
+	x &= m;
+	y &= m;
+	r = (x + y + carry) & m;
+	if (setflags) {
+		c = sf ? r < x || (carry && r == x) : (x + y + carry) >> 32;
+		set_nzcv(regs, r >> (size - 1), !r, c,
+			 (~(x ^ y) & (x ^ r)) >> (size - 1) & 1);
+	}
+	return r;
+}
+
+static bool shifted(u64 v, u32 type, u32 amount, bool sf, u64 *out)
+{
+	unsigned int size = sf ? 64 : 32;
+
+	if (amount >= size)
+		return false;
+	v &= ones(size);
+	switch (type) {
+	case 0: v <<= amount; break;
+	case 1: v >>= amount; break;
+	case 2: v = sf ? (u64)((s64)v >> amount) : (u32)((s32)v >> amount); break;
+	default: v = ror(v, amount, size); break;
+	}
+	*out = v & ones(size);
+	return true;
+}
+
+static bool load(u64 addr, unsigned int size, bool sign, bool to64, u64 *out)
+{
+	u64 v = 0;
+
+	if (copy_from_user(&v, (void __user *)addr, size))
+		return false;
+	if (sign) {
+		v = sign_extend64(v, size * 8 - 1);
+		if (!to64)
+			v = (u32)v;
+	}
+	*out = v;
+	return true;
+}
+
 /*
  * 在目标线程的可睡眠上下文中模拟一条指令。返回 false 表示不支持或访存失败，
- * 此时寄存器未被改动，应改用 XOL。收录全部普通跳转，以及函数入口处常见的指令。
+ * 此时应改用 XOL(访存失败时由真正的指令去触发该有的异常)。比 XOL 少陷入一次，
+ * 所以尽量覆盖常见的整数指令；浮点/SIMD 和 PAC 不在此列。
  */
 bool insn_emulate(struct pt_regs *regs, u32 insn)
 {
-	u32 rd = insn & 0x1f, rn = (insn >> 5) & 0x1f, rt2 = (insn >> 10) & 0x1f;
-	u64 next = regs->pc + 4, addr, val;
+	u32 rd = insn & 0x1f, rn = (insn >> 5) & 0x1f, rm = (insn >> 16) & 0x1f;
+	u32 rt2 = (insn >> 10) & 0x1f;
+	u64 next = regs->pc + 4, addr, val, a, b = 0, wmask, tmask;
+	bool sf = insn >> 31;
 
 	/* NOP、BTI */
 	if (insn == 0xd503201f || (insn & 0xffffff3f) == 0xd503241f)
@@ -131,30 +233,113 @@ bool insn_emulate(struct pt_regs *regs, u32 insn)
 		goto done;
 	}
 
-	/* ADD/SUB 立即数，不改标志位 */
-	if ((insn & 0x3f800000) == 0x11000000) {
-		u64 imm = (insn >> 10) & 0xfff;
+	/* ADD/SUB/ADDS/SUBS 立即数 */
+	if ((insn & 0x1f800000) == 0x11000000) {
+		bool sub = insn & BIT(30), s = insn & BIT(29);
 
+		b = (insn >> 10) & 0xfff;
 		if (insn & BIT(22))
-			imm <<= 12;
-		val = reg_sp(regs, rn);
-		val = insn & BIT(30) ? val - imm : val + imm;
-		set_reg_sp(regs, rd, insn >> 31 ? val : (u32)val);
+			b <<= 12;
+		val = add_carry(regs, reg_sp(regs, rn), sub ? ~b : b, sub, sf, s);
+		if (s)
+			set_reg(regs, rd, val);
+		else
+			set_reg_sp(regs, rd, val);
 		goto done;
 	}
-	/* MOV (寄存器) */
-	if ((insn & 0x7fe0ffe0) == 0x2a0003e0) {
-		val = reg(regs, (insn >> 16) & 0x1f);
-		set_reg(regs, rd, insn >> 31 ? val : (u32)val);
-		goto done;
-	}
-	/* MOVZ */
-	if ((insn & 0x7f800000) == 0x52800000) {
-		u32 hw = (insn >> 21) & 3;
+	/* AND/ORR/EOR/ANDS 立即数 */
+	if ((insn & 0x1f800000) == 0x12000000) {
+		u32 opc = (insn >> 29) & 3;
 
-		if (!(insn >> 31) && hw > 1)
+		if ((!sf && (insn & BIT(22))) ||
+		    !bitmasks((insn >> 22) & 1, (insn >> 10) & 0x3f,
+			      (insn >> 16) & 0x3f, true, &wmask, &tmask))
 			return false;
-		set_reg(regs, rd, (u64)((insn >> 5) & 0xffff) << (hw * 16));
+		a = reg(regs, rn);
+		val = opc == 1 ? a | wmask : opc == 2 ? a ^ wmask : a & wmask;
+		if (!sf)
+			val = (u32)val;
+		if (opc == 3) {
+			set_nzcv(regs, val >> (sf ? 63 : 31), !val, 0, 0);
+			set_reg(regs, rd, val);
+		} else {
+			set_reg_sp(regs, rd, val);
+		}
+		goto done;
+	}
+	/* MOVN、MOVZ、MOVK */
+	if ((insn & 0x1f800000) == 0x12800000) {
+		u32 opc = (insn >> 29) & 3, hw = (insn >> 21) & 3;
+		u64 imm = (u64)((insn >> 5) & 0xffff) << (hw * 16);
+
+		if (opc == 1 || (!sf && hw > 1))
+			return false;
+		val = opc == 0 ? ~imm : opc == 2 ? imm :
+		      (reg(regs, rd) & ~(0xffffULL << (hw * 16))) | imm;
+		set_reg(regs, rd, sf ? val : (u32)val);
+		goto done;
+	}
+	/* SBFM、BFM、UBFM：移位、位域、符号/零扩展 */
+	if ((insn & 0x1f800000) == 0x13000000) {
+		u32 opc = (insn >> 29) & 3, n = (insn >> 22) & 1;
+		u32 immr = (insn >> 16) & 0x3f, imms = (insn >> 10) & 0x3f;
+		unsigned int size = sf ? 64 : 32;
+		u64 dst, src, bot, top;
+
+		if (opc == 3 || n != sf || (!sf && ((immr | imms) & 0x20)) ||
+		    !bitmasks(n, imms, immr, false, &wmask, &tmask))
+			return false;
+		dst = opc == 1 ? reg(regs, rd) : 0;
+		src = reg(regs, rn) & ones(size);
+		bot = (dst & ~wmask) | (ror(src, immr, size) & wmask);
+		top = opc ? dst : (src >> imms) & 1 ? ~0ULL : 0;
+		val = (top & ~tmask) | (bot & tmask);
+		set_reg(regs, rd, sf ? val : (u32)val);
+		goto done;
+	}
+	/* AND/BIC/ORR/ORN/EOR/EON/ANDS/BICS 移位寄存器，含 MOV、MVN、TST */
+	if ((insn & 0x1f000000) == 0x0a000000) {
+		u32 opc = (insn >> 29) & 3;
+
+		if (!shifted(reg(regs, rm), (insn >> 22) & 3, (insn >> 10) & 0x3f,
+			     sf, &b))
+			return false;
+		if (insn & BIT(21))
+			b = ~b;
+		a = reg(regs, rn);
+		val = opc == 1 ? a | b : opc == 2 ? a ^ b : a & b;
+		if (!sf)
+			val = (u32)val;
+		if (opc == 3)
+			set_nzcv(regs, val >> (sf ? 63 : 31), !val, 0, 0);
+		set_reg(regs, rd, val);
+		goto done;
+	}
+	/* ADD/SUB/ADDS/SUBS 移位寄存器，含 CMP、NEG */
+	if ((insn & 0x1f200000) == 0x0b000000) {
+		bool sub = insn & BIT(30);
+		u32 type = (insn >> 22) & 3;
+
+		if (type == 3 || !shifted(reg(regs, rm), type, (insn >> 10) & 0x3f,
+					  sf, &b))
+			return false;
+		val = add_carry(regs, reg(regs, rn), sub ? ~b : b, sub, sf,
+				insn & BIT(29));
+		set_reg(regs, rd, val);
+		goto done;
+	}
+	/* CSEL、CSINC、CSINV、CSNEG，含 CSET */
+	if ((insn & 0x3fe00800) == 0x1a800000) {
+		if (cond_holds((insn >> 12) & 0xf, regs->pstate)) {
+			val = reg(regs, rn);
+		} else {
+			val = reg(regs, rm);
+			if (insn & BIT(30))
+				val = ~val;
+			if (insn & BIT(10))
+				val++;
+		}
+		set_reg(regs, rd, sf ? val : (u32)val);
 		goto done;
 	}
 	/* ADR、ADRP */
@@ -167,42 +352,98 @@ bool insn_emulate(struct pt_regs *regs, u32 insn)
 		goto done;
 	}
 
+	/* 以下访存。SP 未对齐时让真正的指令去触发异常 */
+
 	/* LDR (字面量)：W、X、SW */
 	if ((insn & 0xff000000) == 0x18000000 || (insn & 0xff000000) == 0x98000000 ||
 	    (insn & 0xff000000) == 0x58000000) {
 		addr = regs->pc + ((s64)sign_extend32(insn >> 5, 18) << 2);
-		if (insn >> 24 == 0x58) {
-			if (get_user(val, (u64 __user *)addr))
-				return false;
-		} else {
-			u32 w;
-
-			if (get_user(w, (u32 __user *)addr))
-				return false;
-			val = insn >> 31 ? (u64)(s64)(s32)w : w;
-		}
+		if (!load(addr, insn >> 24 == 0x58 ? 8 : 4, insn >> 31, true, &val))
+			return false;
 		set_reg(regs, rd, val);
 		goto done;
 	}
-	/* STP X，带偏移或前变址 */
-	if ((insn & 0xff400000) == 0xa9000000) {
-		u64 pair[2] = { reg(regs, rd), reg(regs, rt2) };
+	/* LDP/STP，W 和 X，三种变址方式 */
+	if ((insn & 0x7e000000) == 0x28000000) {
+		unsigned int sz = sf ? 8 : 4;
+		u32 mode = (insn >> 23) & 3;
+		s64 off = (s64)sign_extend32(insn >> 15, 6) * sz;
+		u64 base = reg_sp(regs, rn);
+		u32 w[2];
 
-		addr = reg_sp(regs, rn) + ((s64)sign_extend32(insn >> 15, 6) << 3);
-		if (((rn == 31 ? regs->sp : 0) & 15) || (addr & 7) ||
-		    copy_to_user((void __user *)addr, pair, sizeof(pair)))
+		if ((rn == 31 && (base & 15)) ||
+		    ((mode & 1) && rn != 31 && (rn == rd || rn == rt2)))
 			return false;
-		if (insn & BIT(23))
-			set_reg_sp(regs, rn, addr);
+		addr = mode == 1 ? base : base + off;
+		if (insn & BIT(22)) {
+			if (rd == rt2 || !load(addr, sz, false, true, &a) ||
+			    !load(addr + sz, sz, false, true, &b))
+				return false;
+			set_reg(regs, rd, a);
+			set_reg(regs, rt2, b);
+		} else if (sf) {
+			u64 x[2] = { reg(regs, rd), reg(regs, rt2) };
+
+			if (copy_to_user((void __user *)addr, x, sizeof(x)))
+				return false;
+		} else {
+			w[0] = reg(regs, rd);
+			w[1] = reg(regs, rt2);
+			if (copy_to_user((void __user *)addr, w, sizeof(w)))
+				return false;
+		}
+		if (mode & 1)
+			set_reg_sp(regs, rn, base + off);
 		goto done;
 	}
-	/* STR X，前变址 */
-	if ((insn & 0xffe00c00) == 0xf8000c00) {
-		addr = reg_sp(regs, rn) + sign_extend32(insn >> 12, 8);
-		if (((rn == 31 ? regs->sp : 0) & 15) || (addr & 7) ||
-		    put_user(reg(regs, rd), (u64 __user *)addr))
+	/* LDR/STR 各种宽度：无符号偏移、前/后变址、不缩放偏移、寄存器偏移 */
+	if ((insn & 0x3f000000) == 0x39000000 || (insn & 0x3f200000) == 0x38000000 ||
+	    (insn & 0x3f200c00) == 0x38200800) {
+		u32 size = insn >> 30, opc = (insn >> 22) & 3;
+		u64 base = reg_sp(regs, rn);
+		bool wb = false, post = false;
+		s64 off;
+
+		if (insn & BIT(24)) {
+			off = ((insn >> 10) & 0xfff) << size;
+		} else if (!(insn & BIT(21))) {
+			u32 idx = (insn >> 10) & 3;
+
+			if (idx == 2)
+				return false;	/* LDTR/STTR */
+			off = sign_extend32(insn >> 12, 8);
+			wb = idx & 1;
+			post = idx == 1;
+		} else {
+			a = reg(regs, rm);
+			switch ((insn >> 13) & 7) {
+			case 2: a = (u32)a; break;
+			case 6: a = (s64)(s32)a; break;
+			case 3: case 7: break;
+			default: return false;
+			}
+			off = a << (insn & BIT(12) ? size : 0);
+		}
+		if (opc == 2 && size == 3) {	/* PRFM */
+			if (wb)
+				return false;
+			goto done;
+		}
+		if ((opc == 3 && size >= 2) || (rn == 31 && (base & 15)) ||
+		    (wb && rn != 31 && rn == rd))
 			return false;
-		set_reg_sp(regs, rn, addr);
+		addr = post ? base : base + off;
+		if (!opc) {
+			val = reg(regs, rd);
+			if (copy_to_user((void __user *)addr, &val, 1 << size))
+				return false;
+		} else {
+			if (!load(addr, 1 << size, opc >= 2, opc == 2, &val))
+				return false;
+			set_reg(regs, rd, val);
+		}
+		if (wb)
+			set_reg_sp(regs, rn, base + off);
 		goto done;
 	}
 	return false;

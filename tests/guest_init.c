@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <sys/klog.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -34,9 +35,16 @@
 static int fd, fails;
 static int xflags;			/* 执行断点用哪种实现 */
 static const char *kind = "硬件";
+static double now_s(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
 #define CHECK(c, ...) do { \
 	int ok_ = !!(c); \
-	printf("%s: ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); puts(""); \
+	printf("%s: ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); printf("  @%.1fs\n", now_s()); \
 	if (!ok_) fails++; } while (0)
 
 /* 与子进程共享 */
@@ -117,6 +125,89 @@ asm(".text\n.arch armv8.3-a\n.global branches\n.type branches,%function\n.balign
 "	ldp x29, x30, [sp], #16\n"
 "	ret\n"
 ".global branches_end\nbranches_end:\n");
+
+/* 内核里模拟的各类整数指令，夹杂少量走 XOL 的 */
+uint64_t emu_seq(uint64_t x);
+extern uint32_t emu_seq_end[];
+asm(".text\n"
+".macro F a, b, c, d\n"
+"	add x1, x1, \\a\n	eor x1, x1, \\b, ror #13\n"
+"	add x1, x1, \\c, lsl #3\n	eor x1, x1, \\d, ror #29\n"
+".endm\n"
+".macro FL\n	mrs x2, nzcv\n	add x1, x1, x2, lsr #28\n	ror x1, x1, #5\n.endm\n"
+".global emu_seq\nemu_seq:\n"
+"	stp x29, x30, [sp, #-128]!\n	mov x29, sp\n	stp x19, x20, [sp, #16]\n"
+"	mov x1, x0\n	mov x19, #0x1234\n	movk x19, #0xabcd, lsl #16\n"
+"	movk x19, #0x8765, lsl #48\n	movn x20, #0x55, lsl #16\n"
+"	mov w2, #-7\n	movk w2, #0x1, lsl #16\n"
+"	orr x3, xzr, #0xff00ff00ff00ff00\n	and x4, x19, #0xfffffffffffffff0\n"
+"	eor w5, w19, #0x80000001\n"
+"	F x2, x3, x4, x5\n"
+"	ands x6, x19, #0x8000000000000000\n	cset x7, mi\n"
+"	FL\n"
+"	tst w19, #0xf\n	csinc x8, x7, x19, eq\n	csinv w9, w19, w20, ne\n"
+"	csneg x10, x19, x20, eq\n"
+"	F x6, x8, x9, x10\n"
+"	lsl x9, x19, #7\n	lsr w10, w19, #3\n	asr x11, x19, #13\n	sxtw x12, w19\n"
+"	F x9, x10, x11, x12\n"
+"	sxtb w13, w19\n	uxth w14, w19\n	ubfx x15, x19, #5, #17\n	sbfx x16, x19, #9, #11\n"
+"	F x13, x14, x15, x16\n"
+"	mov x17, x20\n	bfi x17, x19, #20, #12\n	bfxil w17, w19, #4, #8\n"
+"	ubfiz x2, x19, #40, #9\n	sbfiz w3, w19, #3, #6\n	asr w4, w19, #31\n"
+"	F x17, x2, x3, x4\n"
+"	adds x3, x19, x20\n	FL\n"
+"	subs w4, w19, w20, lsl #3\n	FL\n"
+"	cmn x19, #0xfff, lsl #12\n	FL\n"
+"	cmp w19, #0x234\n	FL\n"
+"	cmp x20, x19, asr #5\n	FL\n"
+"	negs x5, x19, lsr #60\n	FL\n"
+"	adds w6, w19, w19\n	FL\n"
+"	subs x7, x20, x20\n	FL\n"
+"	mov x8, #0x7fffffffffffffff\n	adds x8, x8, #1\n	FL\n"
+"	mov w9, #0x80000000\n	subs w9, w9, #1\n	FL\n"
+"	add x10, x19, x20, lsr #9\n	sub w11, w19, w20, asr #2\n"
+"	F x3, x4, x5, x6\n	F x7, x8, x9, x10\n	add x1, x1, x11\n"
+"	bic x2, x19, x20, ror #5\n	orn w3, w19, w20, lsl #4\n"
+"	eon x4, x19, x20, asr #17\n	bics w5, w19, w20, lsr #1\n	FL\n"
+"	mvn x6, x19\n	orr w7, w19, w20, ror #31\n	eor x8, x19, x20, lsl #63\n"
+"	and w9, w19, w20\n"
+"	F x2, x3, x4, x5\n	F x6, x7, x8, x9\n"
+	/* 访存 */
+"	stp x19, x20, [sp, #32]\n	stp x20, x19, [sp, #48]\n	stp x19, x19, [sp, #64]\n"
+"	stp w19, w20, [sp, #80]\n	stp w20, w19, [sp, #88]\n	stp xzr, x20, [sp, #96]\n"
+"	stp x19, xzr, [sp, #112]\n"
+"	str x19, [sp, #32]\n	str w20, [sp, #40]\n	ldr w2, [sp, #32]\n"
+"	ldrsw x3, [sp, #36]\n	ldrb w4, [sp, #33]\n	ldrsb w5, [sp, #35]\n"
+"	F x2, x3, x4, x5\n"
+"	ldrsb x2, [sp, #35]\n	ldrsh x3, [sp, #34]\n	ldrsh w4, [sp, #38]\n	ldrh w5, [sp, #32]\n"
+"	F x2, x3, x4, x5\n"
+"	strh w20, [sp, #44]\n	strb w19, [sp, #46]\n	stur x20, [sp, #49]\n"
+"	ldur x2, [sp, #41]\n	ldur w3, [sp, #45]\n	ldr x4, [sp, #48]\n	ldr x5, [sp, #56]\n"
+"	F x2, x3, x4, x5\n"
+"	add x9, sp, #64\n	str x20, [x9], #8\n	str w19, [x9, #-12]!\n"
+"	ldr x2, [x9], #-8\n	ldr w3, [x9, #4]!\n	ldrb w4, [x9], #1\n	ldrsh x5, [x9, #-3]!\n"
+"	mov x10, sp\n	sub x10, x9, x10\n"
+"	F x2, x3, x4, x5\n	add x1, x1, x10\n"
+"	mov x10, #1\n	mov x12, #-1\n	add x11, sp, #32\n"
+"	ldr x2, [x11, x10, lsl #3]\n	ldrb w3, [x11, w10, uxtw]\n"
+"	ldr w4, [x9, w12, sxtw #2]\n	ldrsw x5, [x11, x10]\n"
+"	str w19, [x11, x10, lsl #2]\n	strb w20, [x9, x12]\n	strh w19, [x9, w12, sxtw #1]\n"
+"	F x2, x3, x4, x5\n"
+"	ldp x2, x3, [sp, #32]\n	ldp w4, w5, [sp, #84]\n"
+"	add x9, sp, #96\n	stp x19, x20, [x9, #-16]!\n	stp w20, w19, [x9], #16\n"
+"	ldp x6, x7, [x9, #-16]!\n	ldp w8, w13, [x9], #8\n"
+"	F x2, x3, x4, x5\n	F x6, x7, x8, x13\n"
+"	ldp x2, x3, [sp, #48]\n	ldp x4, x5, [sp, #64]\n	ldp x6, x7, [sp, #96]\n"
+"	F x2, x3, x4, x5\n	add x1, x1, x6\n	eor x1, x1, x7\n"
+"	prfm pldl1keep, [sp, #32]\n	nop\n"
+"	ldp x19, x20, [sp, #16]\n	mov x0, x1\n	ldp x29, x30, [sp], #128\n	ret\n"
+".global emu_seq_end\nemu_seq_end:\n");
+
+__attribute__((noinline)) uint64_t target2(const char *s, uint64_t i)
+{
+	asm volatile("" : "+r"(s), "+r"(i));
+	return i + (uintptr_t)s;
+}
 
 __attribute__((noinline)) uint64_t target_fn(uint64_t i)
 {
@@ -343,10 +434,12 @@ static void test_xom(void)
 	reap(p);
 }
 
+static uint64_t (*seq_fn)(uint64_t) = branches;
+static uint64_t seq_arg = 6;
 static void child_branches(void)
 {
 	wait_go();
-	sh->result = branches(6);
+	sh->result = seq_fn(seq_arg);
 	sh->done = 1;
 	for (;;) pause();
 }
@@ -374,11 +467,14 @@ static void count_by_ptrace(uint32_t *start, uint32_t *end, int *cnt)
 	reap(p);
 }
 
-static void test_branches(void)
+static void test_seq(uint64_t (*fn)(uint64_t), uint32_t *end, uint64_t arg, const char *what)
 {
 	static int expect[1024];
-	uint64_t want = branches(6);
-	uint32_t *start = (uint32_t *)branches, *end = branches_end;
+	uint64_t want = fn(arg);
+	uint32_t *start = (uint32_t *)fn;
+
+	seq_fn = fn;
+	seq_arg = arg;
 	int bad = 0, total = 0;
 
 	/* 避免编译器对两个独立符号的比较做假设 */
@@ -415,9 +511,10 @@ static void test_branches(void)
 		reap(p);
 	}
 	printf("[%s] ", kind);
-	CHECK(!bad && end - start > 100 && expect[0] == 1, "逐条指令下断，命中次数与 ptrace 单步一致 (%zu 条, %d 次命中)",
-	      (size_t)(end - start), total);
+	CHECK(!bad && end - start > 100 && expect[0] == 1, "%s逐条下断，结果不变，命中次数与 ptrace 单步一致 (%zu 条, %d 次命中)",
+	      what, (size_t)(end - start), total);
 }
+static void test_branches(void) { test_seq(branches, branches_end, 6, "跳转指令"); }
 
 static void child_calls(void)
 {
@@ -1279,6 +1376,152 @@ static void test_watch(void)
 	reap(p);
 }
 
+/* ---- 条件、采集、mmap 缓冲 ---- */
+static int add_bp_ex(struct ctfdbg_bp *b)
+{
+	if (b->type == CTFDBG_BP_X) b->flags |= xflags;
+	if (!b->len) b->len = b->type == CTFDBG_BP_X ? 4 : 8;
+	return ioctl(fd, CTFDBG_BP_ADD, b) ? -errno : 0;
+}
+static int run_calls(struct ctfdbg_bp *b, struct ctfdbg_event *first)
+{
+	struct ctfdbg_event e;
+	pid_t p = spawn(child_calls);
+	int n = 0;
+
+	b->pid = p;
+	if (b->tid == -1) b->tid = p;
+	if (add_bp_ex(b)) n = -1000;
+	sh->go = 1;
+	if (!wait_done(5000)) n = -2000;
+	while (next_event(&e, 0)) if (!n++ && first) *first = e;
+	del_all();
+	reap(p);
+	return n;
+}
+extern char __executable_start[], etext[];
+static void child_cap(void)
+{
+	static char buf[32] = "captured-by-ctfdbg";
+
+	wait_go();
+	for (int i = 0; i < 3; i++) target2(buf, i);
+	sh->done = 1;
+	for (;;) pause();
+}
+static void test_filter(void)
+{
+	struct ctfdbg_event e;
+	struct ctfdbg_bp b;
+	int n, m, k, j;
+
+	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = (uintptr_t)target_fn, .ncond = 2,
+		.cond = { { .reg = 0, .op = CTFDBG_CMP_GE, .value = 10 }, { .reg = 0, .op = CTFDBG_CMP_LT, .value = 20 } } };
+	n = run_calls(&b, &e);
+	b.skip = 3;
+	m = run_calls(&b, &e);
+	CHECK(n == 10 && m == 7 && e.regs[0] == 13, "[%s] 条件断点 10<=x0<20 命中 %d，再跳过 3 次命中 %d", kind, n, m);
+
+	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = (uintptr_t)target_fn, .ncond = 3,
+		.cond = { { .reg = 0, .op = CTFDBG_CMP_AND, .value = 1 }, { .reg = CTFDBG_REG_PC, .op = CTFDBG_CMP_EQ, .value = (uintptr_t)target_fn },
+			  { .reg = 0, .op = CTFDBG_CMP_NE, .value = 7 } } };
+	n = run_calls(&b, NULL);
+	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = (uintptr_t)target_fn, .tid = -1 };
+	m = run_calls(&b, NULL);
+	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = (uintptr_t)target_fn, .tid = 1 };
+	k = run_calls(&b, NULL);
+	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = (uintptr_t)target_fn, .flags = CTFDBG_BPF_STOP, .ncond = 1,
+		.cond = { { .reg = 0, .op = CTFDBG_CMP_GT, .value = 1000 } } };
+	j = run_calls(&b, NULL);
+	CHECK(n == 49 && m == 100 && k == 0 && j == 0, "[%s] 位测试/!=/pc 条件 %d，按线程过滤 %d/%d，条件不成立时不停住 (%d)", kind, n, m, k, j);
+
+	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = 0x1000, .ncond = 5 };
+	n = add_bp_ex(&b);
+	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = 0x1000, .ncond = 1, .cond = { { .reg = 33 } } };
+	m = add_bp_ex(&b);
+	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = 0x1000, .cap = { { .reg = 0, .len = 65 } } };
+	k = add_bp_ex(&b);
+	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = 0x1000, .flags = 8 };
+	j = add_bp_ex(&b);
+	CHECK(n == -EINVAL && m == -EINVAL && k == -EINVAL && j == -EINVAL, "非法的条件和采集参数被拒绝");
+
+	pid_t p = spawn(child_cap);
+	b = (struct ctfdbg_bp){ .pid = p, .type = CTFDBG_BP_X, .addr = (uintptr_t)target2, .flags = CTFDBG_BPF_BACKTRACE,
+		.cap = { { .reg = 0, .len = 19, .offset = 0 }, { .reg = 0, .len = 8, .offset = 0x7f000000 } } };
+	n = add_bp_ex(&b);
+	sh->go = 1;
+	wait_done(3000);
+	n |= !next_event(&e, 100);
+	CHECK(!n && e.cap[0].len == 19 && !strcmp((char *)e.cap[0].data, "captured-by-ctfdbg") && e.cap[0].addr == e.regs[0] &&
+	      e.cap[1].len == 0 && e.cap[1].addr == e.regs[0] + 0x7f000000,
+	      "[%s] 命中时采集内存，读不到的留空", kind);
+	CHECK(!n && e.bt_len >= 3 && e.bt[0] == e.regs[30] && e.bt[0] - (uintptr_t)child_cap < 256 &&
+	      e.bt[1] > (uintptr_t)__executable_start && e.bt[1] < (uintptr_t)etext && e.bt[2] < (uintptr_t)etext,
+	      "[%s] 调用栈回溯并去掉 PAC (%u 层)", kind, e.bt_len);
+	del_all();
+	reap(p);
+}
+static void *ring_ev(struct ctfdbg_ring *r, uint64_t i) { return (char *)r + r->data_off + (i % r->size) * r->event_size; }
+static void test_ring(void)
+{
+	struct ctfdbg_info inf;
+	struct ctfdbg_event e, *q;
+	struct pollfd pf = { .events = POLLIN };
+	int main_fd = fd, ok = 1, n;
+
+	ioctl(fd, CTFDBG_GET_INFO, &inf);
+	fd = open(CTFDBG_DEV, O_RDWR);
+	struct ctfdbg_ring *r = mmap(0, inf.ring_bytes, 3, MAP_SHARED, fd, 0);
+	CHECK(r != MAP_FAILED && r->size >= 4096 && r->event_size == sizeof(e) && !r->head &&
+	      mmap(0, inf.ring_bytes + 4096, 3, MAP_SHARED, fd, 0) == MAP_FAILED, "mmap 事件缓冲 (%u 字节)", inf.ring_bytes);
+	if (r == MAP_FAILED) { close(fd); fd = main_fd; return; }
+	pf.fd = fd;
+
+	pid_t p = spawn(child_calls);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, CTFDBG_BPF_SHADOW, NULL);
+	sh->go = 1;
+	wait_done(3000);
+	n = poll(&pf, 1, 0);
+	for (uint64_t i = 0; i < r->head; i++) {
+		q = ring_ev(r, i);
+		ok &= q->regs[0] == i && q->seq == i + 1 && q->pc == (uintptr_t)target_fn;
+	}
+	ok &= r->head == 100 && n == 1;
+	r->tail = r->head;
+	CHECK(ok && poll(&pf, 1, 0) == 0, "通过 mmap 读到 100 个事件，写回 tail 后 poll 为空");
+	del_all();
+	reap(p);
+
+	/* 不取走：写满后丢弃并计数；read() 与 mmap 看到的是同一队列 */
+	code = mkcode(1000, 5);
+	p = spawn(child_hot);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)code, 4, CTFDBG_BPF_SHADOW, NULL);
+	sh->go = 1;
+	wait_done(20000);
+	uint64_t h = r->head, t = r->tail;
+	ok = h - t == r->size && r->lost == 8000 - r->size && read(fd, &e, sizeof(e)) == sizeof(e) &&
+	     e.seq == 101 && r->tail == t + 1;
+	CHECK(ok, "缓冲写满后丢弃并计数 (%llu 个，丢 %llu)", (unsigned long long)(h - t), (unsigned long long)r->lost);
+	/* tail 写坏：驱动当作已读完，不越界 */
+	r->tail = ~0ull;
+	r->size = 0;
+	r->data_off = 1 << 30;
+	sh->go = 1;
+	usleep(100000);
+	ok = r->head == h + 1 && poll(&pf, 1, 0) == 0;
+	r->tail = h;
+	n = read(fd, &e, sizeof(e));
+	CHECK(ok && n == sizeof(e) && e.seq == 4197 && e.lost == 3904 && r->tail == h + 1, "用户态写坏缓冲头后驱动仍正常");
+	del_all();
+	reap(p);
+	munmap(code, 8192);
+	close(fd);
+	ok = r->head == h + 1;		/* 映射还在，内存不能被释放 */
+	munmap(r, inf.ring_bytes);
+	fd = main_fd;
+	CHECK(ok, "关闭 fd 后映射仍可读");
+}
+
 /* ---- 硬件执行断点专属 ---- */
 extern long raw_fork(void);
 asm(".text\n.balign 4\n.global raw_fork\nraw_fork:\n	mov x0, #17\n	mov x1, #0\n	mov x2, #0\n"
@@ -1447,6 +1690,106 @@ static void test_hwx(void)
 	reap(p);
 }
 
+/* ---- 命令行工具 ---- */
+static int cli(char *out, size_t n, char *const argv[])
+{
+	int pp[2], st = -1;
+	ssize_t got, len = 0;
+
+	pipe(pp);
+	pid_t c = fork();
+	if (!c) { dup2(pp[1], 1); close(pp[0]); close(pp[1]); execv("/ctfdbg", argv); _exit(127); }
+	close(pp[1]);
+	while ((got = read(pp[0], out + len, n - 1 - len)) > 0) {
+		len += got;
+		out[len] = 0;
+		/* 断点都装好了，放行目标 */
+		if (strstr(out, "Ctrl-C")) sh->go = 1;
+	}
+	out[len] = 0;
+	close(pp[0]);
+	waitpid(c, &st, 0);
+	return st;
+}
+/* 造一个 APK：里面的 libt.so 未压缩、按页对齐；子进程把它直接映射进来 */
+#define APK_SO_OFF 8192
+static void *apk_map;
+static void child_apk(void)
+{
+	int f = open("/t.apk", O_RDONLY);
+
+	apk_map = mmap(0, 8192, PROT_READ | PROT_EXEC, MAP_PRIVATE, f, APK_SO_OFF);
+	sh->result = (uintptr_t)apk_map;
+	sh->done = 1;
+	wait_go();
+	for (int i = 0; i < 3; i++) ((fn_t)apk_map)(i);
+	sh->done = 2;
+	for (;;) pause();
+}
+static void put16(uint8_t *p, unsigned v) { p[0] = v; p[1] = v >> 8; }
+static void put32(uint8_t *p, unsigned v) { put16(p, v); put16(p + 2, v >> 16); }
+static void make_apk(void)
+{
+	static const char name[] = "lib/arm64-v8a/libt.so";
+	static const uint32_t body[] = { 0x91000400 /* add x0, x0, #1 */, 0xd65f03c0 /* ret */ };
+	unsigned nl = sizeof(name) - 1, extra = APK_SO_OFF - 30 - nl, size = 8192, cd = APK_SO_OFF + size;
+	uint8_t *b = calloc(1, cd + 46 + nl + 22);
+
+	put32(b, 0x04034b50); put32(b + 18, size); put32(b + 22, size); put16(b + 26, nl); put16(b + 28, extra);
+	memcpy(b + 30, name, nl);
+	memcpy(b + APK_SO_OFF, body, sizeof(body));
+	put32(b + cd, 0x02014b50); put32(b + cd + 20, size); put32(b + cd + 24, size); put16(b + cd + 28, nl);
+	memcpy(b + cd + 46, name, nl);
+	uint8_t *e = b + cd + 46 + nl;
+	put32(e, 0x06054b50); put16(e + 8, 1); put16(e + 10, 1); put32(e + 12, 46 + nl); put32(e + 16, cd);
+	int f = open("/t.apk", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	write(f, b, cd + 46 + nl + 22);
+	close(f);
+	free(b);
+}
+static void test_cli(void)
+{
+	static char out[16384];
+	char s[16], a[64], want[64];
+	pid_t p = spawn(child_calls);
+	int ok = 1;
+
+	add_bp(p, CTFDBG_BP_X, 0x1000, 4, 0, 0);
+	snprintf(s, sizeof(s), "%d", p);
+	char *cmds[][8] = { { "ctfdbg", "info" }, { "ctfdbg", "mm", s }, { "ctfdbg", "read", s, "init+0", "32" },
+			    { "ctfdbg", "vtop", s, "init+0" }, { "ctfdbg", "maps", s } };
+	for (unsigned i = 0; i < sizeof(cmds) / sizeof(*cmds); i++)
+		CHECK(!cli(out, sizeof(out), cmds[i]) && out[0], "CLI %s", cmds[i][1]);
+	del_all();
+	reap(p);
+
+	make_apk();
+	p = spawn(child_apk);
+	wait_done(3000);
+	snprintf(s, sizeof(s), "%d", p);
+	char *c1[] = { "ctfdbg", "addr", s, "libt.so+0x4", 0 };
+	snprintf(want, sizeof(want), "%llx t.apk!libt.so+0x4\n", (unsigned long long)sh->result + 4);
+	ok = !cli(out, sizeof(out), c1) && !strcmp(out, want);
+	CHECK(ok, "CLI 按名字找到 APK 内直接映射的 so (%s)", strtok(out, "\n"));
+	snprintf(a, sizeof(a), "0x%llx", (unsigned long long)(uintptr_t)target_fn + 4);
+	char *c2[] = { "ctfdbg", "addr", s, a, 0 };
+	snprintf(want, sizeof(want), "init+0x%llx", (unsigned long long)((uintptr_t)target_fn + 4 - (uintptr_t)__executable_start));
+	CHECK(!cli(out, sizeof(out), c2) && strstr(out, want), "CLI 地址显示为 模块+偏移 (%s)", strtok(out, "\n"));
+
+	/* 一次下两个断点，带条件、采集和回溯 */
+	char *c3[] = { "ctfdbg", "bp", s, "x", "libt.so", "-if", "x0>=1", "-cap", "sp:16", "-bt",
+		       "hx", "libt.so+4", "-if", "x0==3", "-skip", "0", "-n", "3", 0 };
+	int st = cli(out, sizeof(out), c3);
+	int n1 = 0, n2 = 0;
+	for (char *q = out; (q = strstr(q, "] bp1 exec")); q++) n1++;
+	for (char *q = out; (q = strstr(q, "] bp2 exec")); q++) n2++;
+	CHECK(!st && n1 == 2 && n2 == 1 && strstr(out, "t.apk!libt.so+0x4") && strstr(out, "  #0 ") && strstr(out, "init+0x"),
+	      "CLI 多个断点、条件、采集、回溯 (st=%d bp1=%d bp2=%d)", st, n1, n2);
+	if (st || n1 != 2 || n2 != 1) printf("%.1500s\n", out);
+	reap(p);
+	unlink("/t.apk");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "exec-child")) {
@@ -1482,6 +1825,7 @@ int main(int argc, char **argv)
 		test_threads();
 		test_misc();
 		test_hwx();
+		test_filter();
 		xflags = CTFDBG_BPF_SHADOW;
 		kind = "影子页";
 		test_branches();
@@ -1491,24 +1835,12 @@ int main(int argc, char **argv)
 		test_threads();
 		test_misc();
 		test_shadow();
+		test_filter();
+		test_seq(emu_seq, emu_seq_end, 0x3141592653589793ull, "模拟的整数指令");
+		test_ring();
 		test_watch();
 		xflags = 0;
-		pid_t p = spawn(child_calls);
-		char s[16], a[32];
-		add_bp(p, CTFDBG_BP_X, 0x1000, 4, 0, 0);
-		snprintf(s, sizeof(s), "%d", p);
-		snprintf(a, sizeof(a), "init+0x%llx", 0ull);
-		for (int i = 0; i < 4; i++) {
-			char *cmds[4][8] = {
-				{ "ctfdbg", "info" }, { "ctfdbg", "mm", s },
-				{ "ctfdbg", "read", s, a, "32" }, { "ctfdbg", "vtop", s, a } };
-			pid_t c = fork();
-			if (!c) { execv("/ctfdbg", cmds[i]); _exit(127); }
-			int st;
-			waitpid(c, &st, 0);
-			CHECK(!st, "CLI %s", cmds[i][1]);
-		}
-		reap(p);
+		test_cli();
 		close(fd);
 		CHECK(!syscall(__NR_delete_module, "ctfdbg", 0), "卸载模块");
 	}

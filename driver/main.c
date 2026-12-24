@@ -5,7 +5,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-#include <asm/sysreg.h>
+#include <linux/vmalloc.h>
 
 #include "ctfdbg.h"
 
@@ -13,7 +13,7 @@ static void session_free(struct kref *ref)
 {
 	struct session *s = container_of(ref, struct session, ref);
 
-	kvfree(s->ring);
+	vfree(s->ring);
 	kfree(s);
 }
 
@@ -22,19 +22,41 @@ void session_put(struct session *s)
 	kref_put(&s->ref, session_free);
 }
 
+static struct ctfdbg_event *ring_slot(struct session *s, u64 idx)
+{
+	return (void *)s->ring + PAGE_SIZE +
+	       (idx % RING_SIZE) * sizeof(struct ctfdbg_event);
+}
+
+/* tail 由用户态维护，不可信：写坏了就当作已全部读完 */
+static u64 ring_tail(struct session *s)
+{
+	u64 tail = READ_ONCE(s->ring->tail);
+
+	return tail > s->head || s->head - tail > RING_SIZE ? s->head : tail;
+}
+
+static bool ring_empty(struct session *s)
+{
+	u64 head = READ_ONCE(s->head), tail = READ_ONCE(s->ring->tail);
+
+	return tail >= head || head - tail > RING_SIZE;
+}
+
 /* 缓冲区满时丢弃新事件并返回 false */
 bool session_push(struct session *s, struct ctfdbg_event *ev)
 {
 	bool ok;
 
 	spin_lock(&s->ring_lock);
-	ok = s->head - s->tail < RING_SIZE;
+	ok = s->head - ring_tail(s) < RING_SIZE;
 	if (ok) {
 		ev->seq = ++s->seq;
 		ev->lost = s->lost;
-		s->ring[s->head++ % RING_SIZE] = *ev;
+		*ring_slot(s, s->head) = *ev;
+		smp_store_release(&s->ring->head, ++s->head);
 	} else {
-		s->lost++;
+		s->ring->lost = ++s->lost;
 	}
 	spin_unlock(&s->ring_lock);
 	if (ok)
@@ -44,12 +66,15 @@ bool session_push(struct session *s, struct ctfdbg_event *ev)
 
 static bool session_pop(struct session *s, struct ctfdbg_event *ev)
 {
+	u64 tail;
 	bool ok;
 
 	spin_lock(&s->ring_lock);
-	ok = s->head != s->tail;
+	tail = ring_tail(s);
+	ok = s->head != tail;
 	if (ok)
-		*ev = s->ring[s->tail++ % RING_SIZE];
+		*ev = *ring_slot(s, tail++);
+	WRITE_ONCE(s->ring->tail, tail);
 	spin_unlock(&s->ring_lock);
 	return ok;
 }
@@ -63,11 +88,14 @@ static int ctfdbg_open(struct inode *inode, struct file *file)
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
-	s->ring = kvcalloc(RING_SIZE, sizeof(*s->ring), GFP_KERNEL);
+	s->ring = vmalloc_user(RING_BYTES);
 	if (!s->ring) {
 		kfree(s);
 		return -ENOMEM;
 	}
+	s->ring->size = RING_SIZE;
+	s->ring->event_size = sizeof(struct ctfdbg_event);
+	s->ring->data_off = PAGE_SIZE;
 	kref_init(&s->ref);
 	mutex_init(&s->lock);
 	init_waitqueue_head(&s->readq);
@@ -109,8 +137,7 @@ static ssize_t ctfdbg_read(struct file *file, char __user *buf, size_t len,
 			break;
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
-		if (wait_event_interruptible(s->readq, READ_ONCE(s->head) !=
-						       READ_ONCE(s->tail)))
+		if (wait_event_interruptible(s->readq, !ring_empty(s)))
 			return -ERESTARTSYS;
 	}
 	return done;
@@ -121,8 +148,14 @@ static __poll_t ctfdbg_poll(struct file *file, poll_table *wait)
 	struct session *s = file->private_data;
 
 	poll_wait(file, &s->readq, wait);
-	return READ_ONCE(s->head) != READ_ONCE(s->tail) ?
-		EPOLLIN | EPOLLRDNORM : 0;
+	return ring_empty(s) ? 0 : EPOLLIN | EPOLLRDNORM;
+}
+
+static int ctfdbg_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct session *s = file->private_data;
+
+	return remap_vmalloc_range(vma, s->ring, vma->vm_pgoff);
 }
 
 static void get_info(struct ctfdbg_info *info)
@@ -131,6 +164,7 @@ static void get_info(struct ctfdbg_info *info)
 	info->page_size = PAGE_SIZE;
 	info->num_brps = sym_num_hw(false);
 	info->num_wrps = sym_num_hw(true);
+	info->ring_bytes = RING_BYTES;
 }
 
 static long ctfdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -203,6 +237,7 @@ static const struct file_operations ctfdbg_fops = {
 	.release = ctfdbg_release,
 	.read = ctfdbg_read,
 	.poll = ctfdbg_poll,
+	.mmap = ctfdbg_mmap,
 	.unlocked_ioctl = ctfdbg_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 };

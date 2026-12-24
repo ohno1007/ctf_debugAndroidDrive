@@ -218,14 +218,53 @@ static void refresh_all(void)
 	preempt_enable();
 }
 
-/* 调试异常上下文。返回 true 表示这是我们的占位事件 */
+/*
+ * 当前线程正在槽位里重新执行触发过观察点的指令，而目标自己的同址观察点被 perf
+ * 重装后又触发了：它在原地址已经计过一次，这次不算，并停用到指令执行完。
+ */
+static bool swallow_foreign(struct perf_event *ev)
+{
+	struct arch_hw_breakpoint *info = counter_arch_bp(ev);
+	struct perf_event **slots = sym_hw_slots(true);
+	struct hwbp_supp *p;
+	unsigned long flags;
+	bool ret = false;
+	int i;
+
+	raw_spin_lock_irqsave(&wp_lock, flags);
+	list_for_each_entry(p, &wp_supp, node) {
+		if (p->task != current || p->place || !p->addr ||
+		    info->address != (p->addr & ~7UL) ||
+		    !(info->ctrl.len & (1U << (p->addr & 7))))
+			continue;
+		if (p->cpu != smp_processor_id())
+			memset(p->foreign, 0, sizeof(p->foreign));
+		p->cpu = smp_processor_id();
+		for (i = 0; i < sym_num_hw(true); i++) {
+			if (slots[i] != ev)
+				continue;
+			p->foreign[i] = ev;
+			write_ctrl(true, i, 0);
+			ret = true;
+		}
+		break;
+	}
+	raw_spin_unlock_irqrestore(&wp_lock, flags);
+	return ret;
+}
+
+/* 调试异常上下文。返回 true 表示内核不必再处理这个事件 */
 static bool on_event(struct perf_event *ev)
 {
 	struct pt_regs *regs = task_pt_regs(current);
 	struct hwbp *w;
 
-	if (ev->overflow_handler != placeholder)
+	/* perf_swevent_event 上各种软件事件都会经过这里，先挑出断点 */
+	if (ev->attr.type != PERF_TYPE_BREAKPOINT)
 		return false;
+	if (ev->overflow_handler != placeholder)
+		return (ev->attr.bp_type & HW_BREAKPOINT_RW) &&
+		       !list_empty(&wp_supp) && swallow_foreign(ev);
 	w = ev->overflow_handler_context;
 	if (current->mm != w->mm)
 		refresh(NULL);		/* 刚执行过 execve */
@@ -348,6 +387,7 @@ int hwbp_add(struct hwbp *w, struct mm_struct *mm,
 	if (!w->ev)
 		return -ENOMEM;
 	for (i = 0; i < nr_cpu_ids; i++) {
+		w->ev[i].attr.type = PERF_TYPE_BREAKPOINT;
 		w->ev[i].attr.bp_type = type;
 		w->ev[i].overflow_handler = placeholder;
 		w->ev[i].overflow_handler_context = w;
@@ -391,7 +431,8 @@ void hwbp_del(struct hwbp *w)
 /*
  * 目标自己的观察点若也命中了这次访问，内核已经上报过，但它的单步标志会被我们
  * 这一项的结果覆盖。指令在槽位里执行时要一并停用，否则会多计一次。
- * 途中被换下 CPU 时 perf 会自己重装，所以只需还原本 CPU 上仍在位的。
+ * 途中被换下 CPU 时 perf 会自己重装，所以只需还原本 CPU 上仍在位的；重装后
+ * 在槽位里再次触发的，由 swallow_foreign() 当场停用。
  */
 static void mute_foreign(struct hwbp_supp *p, unsigned long addr)
 {
@@ -438,6 +479,7 @@ void hwbp_suppress(struct hwbp_supp *p, struct task_struct *task, bool on,
 	p->on = on;
 	p->task = task;
 	p->place = 0;
+	p->addr = on ? addr : 0;
 	if (on)
 		list_add(&p->node, &wp_supp);
 	else
@@ -461,6 +503,7 @@ void hwbp_place(struct hwbp_supp *p, struct pt_regs *regs, bool svc)
 	p->on = true;
 	p->task = current;
 	p->place = regs->pc;
+	p->addr = 0;
 	p->svc = svc;
 	if (svc)
 		regs->orig_x0 = HWBP_SVC_MARK;

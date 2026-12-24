@@ -9,7 +9,7 @@ CROSS=${CROSS_COMPILE:-aarch64-linux-gnu-}
 W=$PWD/out/qemu
 mkdir -p "$W"
 
-CF="-static -O2 -Wall -mbranch-protection=pac-ret+leaf"
+CF="-static -O2 -Wall -mbranch-protection=pac-ret+leaf -fno-omit-frame-pointer"
 "${CROSS}gcc" $CF -pthread -Wno-unused-result -o "$W/init" tests/guest_init.c || exit 1
 "${CROSS}gcc" $CF -o "$W/ctfdbg" tools/ctfdbg.c || exit 1
 
@@ -21,7 +21,7 @@ run_one() {
 	cp "$W/init" "$W/ctfdbg" "$d/root/"
 	cp "out/ctfdbg-$kmi.ko" "$d/root/ctfdbg.ko" || return 1
 	(cd "$d/root" && printf '%s\n' init ctfdbg ctfdbg.ko | cpio -o -H newc --quiet) >"$d/initrd"
-	timeout 170 qemu-system-aarch64 -M virt,gic-version=3 \
+	timeout 420 qemu-system-aarch64 -M virt,gic-version=3 \
 		-cpu max,pauth-impdef=on -smp 2 -m 1G -nographic -no-reboot \
 		-kernel "$d/Image" -initrd "$d/initrd" \
 		-append "console=ttyAMA0 loglevel=4 panic=-1" >"$d/log" 2>&1 </dev/null

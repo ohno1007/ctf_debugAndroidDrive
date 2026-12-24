@@ -37,7 +37,8 @@ struct break_hook { int unused; };	/* 该接口已被内核移除 */
 #define __nocfi
 #endif
 
-#define RING_SIZE 512	/* 2 的幂 */
+#define RING_SIZE 4096	/* 2 的幂 */
+#define RING_BYTES PAGE_ALIGN(PAGE_SIZE + RING_SIZE * sizeof(struct ctfdbg_event))
 
 struct session {
 	struct kref ref;
@@ -50,8 +51,8 @@ struct session {
 	struct list_head stopped;	/* struct waiter，见 bp.c */
 
 	spinlock_t ring_lock;
-	struct ctfdbg_event *ring;
-	u32 head, tail;
+	struct ctfdbg_ring *ring;	/* 与用户态共享，其中只有 tail 会被读回 */
+	u64 head;
 	u64 seq, lost;
 };
 
@@ -93,6 +94,8 @@ int bp_cont(struct session *s, pid_t tid);
 void bp_drain(void);
 void bp_work_begin(void);
 void bp_work_end(void);
+bool bp_filter(const struct ctfdbg_bp *bp, atomic_t *skipped,
+	       struct pt_regs *regs);
 void bp_report(struct session *s, const struct ctfdbg_bp *bp, u64 hit_addr,
 	       const bool *dead, struct pt_regs *regs);
 
@@ -134,6 +137,7 @@ struct hwbp_supp {
 	/* 一并停用的他人(目标自己)的观察点 */
 	int cpu;
 	struct perf_event *foreign[16];
+	unsigned long addr;		/* 触发地址，没有则为 0 */
 };
 
 int hwbp_add(struct hwbp *w, struct mm_struct *mm,

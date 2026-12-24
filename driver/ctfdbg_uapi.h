@@ -7,13 +7,15 @@
 #include <linux/types.h>
 
 #define CTFDBG_DEV		"/dev/ctfdbg"
-#define CTFDBG_ABI_VERSION	2
+#define CTFDBG_ABI_VERSION	3
 
 struct ctfdbg_info {
 	__u32 abi_version;
 	__u32 page_size;
 	__u32 num_brps;		/* 硬件执行断点槽数 */
 	__u32 num_wrps;		/* 硬件观察点槽数 */
+	__u32 ring_bytes;	/* 事件缓冲的 mmap 长度 */
+	__u32 flags;		/* CTFDBG_INFO_* */
 };
 
 /* ---- 内存布局 ---- */
@@ -96,6 +98,39 @@ struct ctfdbg_read {
 
 #define CTFDBG_BPF_STOP		0x1	/* 命中后停住线程，直到 CONT */
 #define CTFDBG_BPF_SHADOW	0x2	/* 影子页断点，仅限 CTFDBG_BP_X */
+#define CTFDBG_BPF_BACKTRACE	0x4	/* 事件里带上按帧指针回溯的调用栈 */
+
+/* 条件：全部成立才算命中，不成立时既不上报也不停住 */
+#define CTFDBG_REG_SP		31
+#define CTFDBG_REG_PC		32
+
+#define CTFDBG_CMP_EQ		0
+#define CTFDBG_CMP_NE		1
+#define CTFDBG_CMP_LT		2	/* 以下四个按无符号数比较 */
+#define CTFDBG_CMP_LE		3
+#define CTFDBG_CMP_GT		4
+#define CTFDBG_CMP_GE		5
+#define CTFDBG_CMP_AND		6	/* (reg & value) != 0 */
+
+struct ctfdbg_cond {
+	__u8 reg;		/* 0..30、CTFDBG_REG_SP、CTFDBG_REG_PC */
+	__u8 op;		/* CTFDBG_CMP_* */
+	__u8 reserved[6];
+	__aligned_u64 value;
+};
+
+/* 命中时顺手读一段内存放进事件：[reg + offset, +len) */
+struct ctfdbg_capture {
+	__u8 reg;		/* 0..30 或 CTFDBG_REG_SP */
+	__u8 len;		/* 0 为不用，最大 CTFDBG_CAP_LEN */
+	__u16 reserved;
+	__s32 offset;
+};
+
+#define CTFDBG_MAX_COND		4
+#define CTFDBG_MAX_CAP		2
+#define CTFDBG_CAP_LEN		64
+#define CTFDBG_BT_MAX		16
 
 struct ctfdbg_bp {
 	__s32 pid;		/* 进程内任一线程，作用于所有线程 */
@@ -104,10 +139,13 @@ struct ctfdbg_bp {
 	__u32 len;		/* 执行断点固定为 4；观察点 1..8，不可跨 8 字节 */
 	__u32 flags;		/* CTFDBG_BPF_* */
 	__u32 id;		/* out */
-	__u32 reserved;
+	__s32 tid;		/* 非 0：只在该线程上算命中 */
+	__u32 skip;		/* 忽略前 skip 次满足条件的命中 */
+	__u32 ncond;
+	struct ctfdbg_cond cond[CTFDBG_MAX_COND];
+	struct ctfdbg_capture cap[CTFDBG_MAX_CAP];
 };
 
-/* read() 每次返回整数个该结构；fd 支持 poll */
 struct ctfdbg_event {
 	__aligned_u64 seq;
 	__aligned_u64 time_ns;	/* CLOCK_MONOTONIC */
@@ -122,8 +160,33 @@ struct ctfdbg_event {
 	__s32 tgid;
 	__s32 tid;
 	__u32 stopped;		/* 1: 线程正停住等待 CONT */
-	__u32 reserved;
+	__u32 bt_len;
 	char comm[16];
+	/* bt[0] 是 x30，其后是各级返回地址，均已去掉 PAC */
+	__aligned_u64 bt[CTFDBG_BT_MAX];
+	struct {
+		__aligned_u64 addr;
+		__u32 len;	/* 0: 未采集或读取失败 */
+		__u32 reserved;
+		__u8 data[CTFDBG_CAP_LEN];
+	} cap[CTFDBG_MAX_CAP];
+};
+
+/*
+ * 取事件有两种方式，同一会话只应使用一种：
+ *   read()  每次返回整数个 struct ctfdbg_event，fd 支持 poll
+ *   mmap()  以 PROT_READ|PROT_WRITE、MAP_SHARED 映射 ring_bytes 字节，开头是下面
+ *           的结构。head != tail 时，第 (tail % size) 个事件有效，读完后把 tail
+ *           加 1 写回。poll 仍可用于等待
+ */
+struct ctfdbg_ring {
+	__u32 size;		/* 事件个数，2 的幂 */
+	__u32 event_size;
+	__u32 data_off;		/* 事件数组相对映射起点的偏移 */
+	__u32 reserved;
+	__aligned_u64 head;	/* 驱动写 */
+	__aligned_u64 tail;	/* 用户写 */
+	__aligned_u64 lost;
 };
 
 #define CTFDBG_IOC		0xCD
