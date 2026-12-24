@@ -1,0 +1,136 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/* ctfdbg 内核/用户态共用接口 */
+#ifndef CTFDBG_UAPI_H
+#define CTFDBG_UAPI_H
+
+#include <linux/ioctl.h>
+#include <linux/types.h>
+
+#define CTFDBG_DEV		"/dev/ctfdbg"
+#define CTFDBG_ABI_VERSION	1
+
+struct ctfdbg_info {
+	__u32 abi_version;
+	__u32 page_size;
+	__u32 num_brps;		/* 硬件执行断点槽数 */
+	__u32 num_wrps;		/* 硬件观察点槽数 */
+};
+
+/* ---- 内存布局 ---- */
+#define CTFDBG_PROT_R		0x1
+#define CTFDBG_PROT_W		0x2
+#define CTFDBG_PROT_X		0x4
+#define CTFDBG_PROT_SHARED	0x8
+
+#define CTFDBG_NAME_LEN		256
+
+struct ctfdbg_vma {
+	__aligned_u64 start;
+	__aligned_u64 end;
+	__aligned_u64 offset;	/* 文件内偏移(字节)，匿名映射为 0 */
+	__aligned_u64 inode;
+	__aligned_u64 vm_flags;	/* 内核原始 vm_flags，位定义随内核版本变化 */
+	__u32 prot;		/* CTFDBG_PROT_* */
+	__u32 reserved;
+	char name[CTFDBG_NAME_LEN];	/* 过长时保留尾部 */
+};
+
+/* 从 cursor 开始取最多 count 个；返回的 count 为 0 表示结束 */
+struct ctfdbg_maps {
+	__s32 pid;
+	__u32 count;		/* in: vmas 容量；out: 实际个数 */
+	__aligned_u64 cursor;	/* in/out: 起始地址，首次填 0 */
+	__aligned_u64 vmas;	/* struct ctfdbg_vma * */
+};
+
+struct ctfdbg_mm {
+	__s32 pid;
+	__u32 map_count;
+	__aligned_u64 start_code, end_code;
+	__aligned_u64 start_data, end_data;
+	__aligned_u64 start_brk, brk;
+	__aligned_u64 start_stack;
+	__aligned_u64 arg_start, arg_end;
+	__aligned_u64 env_start, env_end;
+	__aligned_u64 mmap_base;
+	__aligned_u64 task_size;
+};
+
+/* ---- 物理页(只读) ---- */
+struct ctfdbg_vtop {
+	__s32 pid;
+	__u32 prot;		/* out: 页表项的权限，可能与 VMA 不同 */
+	__aligned_u64 vaddr;
+	__aligned_u64 paddr;	/* out: 含页内偏移 */
+	__aligned_u64 map_size;	/* out: 该级页表映射大小 4K/64K/2M/1G... */
+	__aligned_u64 entry;	/* out: 原始页表项 */
+};
+
+/*
+ * READ_MEM : addr 是 pid 的虚拟地址，走页表定位物理页后读取
+ * READ_PHYS: addr 是物理地址，忽略 pid，只允许系统内存
+ * 不触发缺页。遇到第一个不可读的页即停止，done 为已读字节数；
+ * 一个字节都没读到时返回错误。
+ */
+struct ctfdbg_read {
+	__s32 pid;
+	__u32 reserved;
+	__aligned_u64 addr;
+	__aligned_u64 size;
+	__aligned_u64 buf;
+	__aligned_u64 done;
+};
+
+/* ---- 断点 ----
+ * 每个观察点除占用一个观察点槽外，还占用一个执行断点槽(用于越过触发指令)。
+ * 槽不够时 BP_ADD 返回 ENOSPC。
+ */
+#define CTFDBG_BP_R		0x1
+#define CTFDBG_BP_W		0x2
+#define CTFDBG_BP_RW		0x3
+#define CTFDBG_BP_X		0x4
+
+#define CTFDBG_BPF_STOP		0x1	/* 命中后停住线程，直到 CONT */
+
+struct ctfdbg_bp {
+	__s32 pid;		/* 进程内任一线程，作用于所有线程 */
+	__u32 type;		/* CTFDBG_BP_* */
+	__aligned_u64 addr;
+	__u32 len;		/* 执行断点固定为 4；观察点 1..8，不可跨 8 字节 */
+	__u32 flags;		/* CTFDBG_BPF_* */
+	__u32 id;		/* out */
+	__u32 threads;		/* out: 已安装的线程数 */
+};
+
+/* read() 每次返回整数个该结构；fd 支持 poll */
+struct ctfdbg_event {
+	__aligned_u64 seq;
+	__aligned_u64 time_ns;	/* CLOCK_MONOTONIC */
+	__aligned_u64 hit_addr;	/* 执行断点为 pc，观察点为被访问地址 */
+	__aligned_u64 lost;	/* 到此为止因缓冲区满丢弃的事件总数 */
+	__aligned_u64 regs[31];
+	__aligned_u64 sp;
+	__aligned_u64 pc;
+	__aligned_u64 pstate;
+	__u32 bp_id;
+	__u32 type;
+	__s32 tgid;
+	__s32 tid;
+	__u32 stopped;		/* 1: 线程正停住等待 CONT */
+	__u32 reserved;
+	char comm[16];
+};
+
+#define CTFDBG_IOC		0xCD
+#define CTFDBG_GET_INFO		_IOR(CTFDBG_IOC, 0, struct ctfdbg_info)
+#define CTFDBG_GET_MAPS		_IOWR(CTFDBG_IOC, 1, struct ctfdbg_maps)
+#define CTFDBG_GET_MM		_IOWR(CTFDBG_IOC, 2, struct ctfdbg_mm)
+#define CTFDBG_VTOP		_IOWR(CTFDBG_IOC, 3, struct ctfdbg_vtop)
+#define CTFDBG_READ_MEM		_IOWR(CTFDBG_IOC, 4, struct ctfdbg_read)
+#define CTFDBG_READ_PHYS	_IOWR(CTFDBG_IOC, 5, struct ctfdbg_read)
+#define CTFDBG_BP_ADD		_IOWR(CTFDBG_IOC, 6, struct ctfdbg_bp)
+#define CTFDBG_BP_DEL		_IOW(CTFDBG_IOC, 7, __u32)	/* id，0 = 全部 */
+#define CTFDBG_BP_SYNC		_IO(CTFDBG_IOC, 8)		/* 给新线程补装断点 */
+#define CTFDBG_CONT		_IOW(CTFDBG_IOC, 9, __s32)	/* tid，0 = 全部 */
+
+#endif

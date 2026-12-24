@@ -1,0 +1,81 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef CTFDBG_H
+#define CTFDBG_H
+
+#include <linux/fs.h>
+#include <linux/kref.h>
+#include <linux/list.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/perf_event.h>
+#include <linux/poll.h>
+#include <linux/spinlock.h>
+#include <linux/task_work.h>
+#include <linux/version.h>
+#include <linux/wait.h>
+
+#include "ctfdbg_uapi.h"
+
+#ifndef CONFIG_ARM64
+#error "ctfdbg 只支持 arm64"
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+#error "ctfdbg 需要 5.10 及以上内核 (GKI)"
+#endif
+
+#undef pr_fmt
+#define pr_fmt(fmt) "ctfdbg: " fmt
+
+#ifndef __nocfi
+#define __nocfi
+#endif
+
+#define RING_SIZE 512	/* 2 的幂 */
+
+struct session {
+	struct kref ref;
+	struct mutex lock;		/* 保护 bps 和 next_id */
+	struct list_head bps;
+	u32 next_id;
+
+	wait_queue_head_t readq;	/* 等事件的读者 */
+	wait_queue_head_t stopq;	/* 停住的目标线程 */
+
+	spinlock_t ring_lock;
+	struct ctfdbg_event *ring;
+	u32 head, tail;
+	u64 seq, lost;
+};
+
+/* sym.c：GKI 未导出给模块的函数 */
+int sym_init(void);
+long sym_copy_nofault(void *dst, const void *src, size_t n);
+struct perf_event *sym_bp_register(struct perf_event_attr *attr,
+				   perf_overflow_handler_t handler,
+				   void *ctx, struct task_struct *task);
+int sym_bp_modify(struct perf_event *pe, struct perf_event_attr *attr);
+void sym_bp_unregister(struct perf_event *pe);
+int sym_task_work_add(struct task_struct *task, struct callback_head *work);
+void sym_sync_tasks(void);
+
+/* mem.c */
+struct task_struct *task_get_by_pid(pid_t pid);
+int mem_maps(struct ctfdbg_maps *a);
+int mem_mm(struct ctfdbg_mm *a);
+int mem_vtop(struct ctfdbg_vtop *a);
+int mem_read(struct ctfdbg_read *a);
+int mem_read_insn(struct mm_struct *mm, unsigned long pc, __le32 *insn);
+int mem_read_phys(struct ctfdbg_read *a);
+
+/* bp.c */
+int bp_add(struct session *s, struct ctfdbg_bp *a);
+int bp_del(struct session *s, u32 id);
+int bp_sync(struct session *s);
+int bp_cont(struct session *s, pid_t tid);
+void bp_drain(void);
+
+/* main.c */
+void session_put(struct session *s);
+bool session_push(struct session *s, struct ctfdbg_event *ev);
+
+#endif

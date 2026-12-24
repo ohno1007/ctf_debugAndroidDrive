@@ -1,0 +1,2 @@
+obj-m := ctfdbg.o
+ctfdbg-y := main.o sym.o mem.o bp.o
