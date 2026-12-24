@@ -961,7 +961,21 @@ static void child_lit2(void) { wait_go(); sh->result = literals(0); sh->done = 1
 uint64_t do_svc(void);
 asm(".global do_svc\ndo_svc:\n	mov x8, #172\n	svc #0\n	ret\n");
 
-static int drain(void) { struct ctfdbg_event e; int n = 0; while (next_event(&e, 0)) n++; return n; }
+/* 批量读并设上限：目标产生事件可能比这里读得快 */
+static int drain(void)
+{
+	static struct ctfdbg_event ev[32];
+	struct pollfd pf = { .fd = fd, .events = POLLIN };
+	int n = 0;
+
+	for (int k = 0; k < 400 && poll(&pf, 1, 0) == 1; k++) {
+		ssize_t r = read(fd, ev, sizeof(ev));
+
+		if (r <= 0) break;
+		n += r / sizeof(ev[0]);
+	}
+	return n;
+}
 
 static void test_shadow(void)
 {
@@ -1374,6 +1388,143 @@ static void test_watch(void)
 	CHECK(!r && ok && n == 100 && cnt == 100, "与 perf 观察点共存，互不影响 (%d,%d)", n, (int)cnt);
 	del_all();
 	reap(p);
+
+	/* 目标把观察点寄存器占满/只剩一个：不抢它的，装不上要能查到 */
+	for (int full = 1; full >= 0; full--) {
+		static volatile uint64_t other[16];
+		struct ctfdbg_bp b;
+		struct ctfdbg_bp_stat st;
+
+		p = spawn(child_calls);
+		pf[0] = perf_wp(p, watched, 0);
+		for (i = 1; i < (int)inf.num_wrps - !full; i++) pf[i] = perf_wp(p, &other[i], 0);
+		r = add_bp(p, CTFDBG_BP_W, (uintptr_t)watched, 8, 0, &b);
+		sh->go = 1;
+		ok = wait_done(5000);
+		for (n = 0; next_event(&e, 0); n++) ;
+		st = (struct ctfdbg_bp_stat){ .id = b.id };
+		r |= ioctl(fd, CTFDBG_BP_STAT, &st);
+		cnt = 0;
+		ok &= read(pf[0], &cnt, 8) == 8;
+		for (i = 0; i < (int)inf.num_wrps - !full; i++) close(pf[i]);
+		if (full)
+			CHECK(!r && ok && n == 0 && st.unarmed > 0 && cnt == 100, "目标占满观察点寄存器：不抢占，并记下未装上 (%d,%d,%llu)", n, (int)cnt, (unsigned long long)st.unarmed);
+		else
+			CHECK(!r && ok && n == 100 && st.unarmed == 0 && cnt == 100, "目标留出一个寄存器时正常命中 (%d,%d)", n, (int)cnt);
+		del_all();
+		reap(p);
+	}
+	p = spawn(child_sleep);
+	wait_done(1000);
+	del_all();
+	reap(p);
+}
+
+/* ---- 多线程在槽位里执行时，另一个线程改 vDSO 的保护属性 ---- */
+static uint32_t *fcode;
+static void *thr_xol(void *a)
+{
+	for (int i = 0; !sh->tid2; i++)
+		if (((fn_t)fcode)(i) != (uint64_t)i + 1) __sync_fetch_and_or(&sh->result, 1);
+	return a;
+}
+static void child_forkxol(void)
+{
+	pthread_t t[3];
+
+	wait_go();
+	for (int i = 0; i < 3; i++) pthread_create(&t[i], 0, thr_xol, 0);
+	char l[256];
+	unsigned long a = 0, b = 0;
+	FILE *f = fopen("/proc/self/maps", "r");
+
+	while (fgets(l, sizeof(l), f))
+		if (strstr(l, "[vdso]")) sscanf(l, "%lx-%lx", &a, &b);
+	fclose(f);
+	for (int i = 0; i < 300; i++) {
+		/* 每次都会让驱动卸下槽位所在的副本 */
+		/* 6.15 起 vDSO 被封存，改不了，也就没有这个问题 */
+		if (mprotect((void *)a, b - a, i & 1 ? 5 : 7) && errno != EPERM) sh->result |= 2;
+		usleep(1000);
+		sh->counter++;
+	}
+	sh->tid2 = 1;
+	for (int i = 0; i < 3; i++) pthread_join(t[i], 0);
+	sh->done = 1;
+	for (;;) pause();
+}
+static void test_forkxol(void)
+{
+	fcode = mmap(0, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	fcode[0] = 0x9e670000;	/* fmov d0, x0：只能挪走执行 */
+	fcode[1] = 0x9e660000;	/* fmov x0, d0 */
+	fcode[2] = 0x91000400;	/* add x0, x0, #1 */
+	fcode[3] = 0xd65f03c0;	/* ret */
+	__builtin___clear_cache((char *)fcode, (char *)fcode + 16);
+	mprotect(fcode, 4096, 5);
+	for (int k = 0; k < 2; k++) {
+		pid_t p = spawn(child_forkxol);
+		int st = 0, n = 0;
+
+		add_bp(p, CTFDBG_BP_X, (uintptr_t)fcode, 4, k ? CTFDBG_BPF_SHADOW : 0, NULL);
+		add_bp(p, CTFDBG_BP_X, (uintptr_t)(fcode + 1), 4, k ? CTFDBG_BPF_SHADOW : 0, NULL);
+		sh->go = 1;
+		for (int i = 0; i < 3000 && !sh->done && waitpid(p, &st, WNOHANG) != p; i++) {
+			n += drain();
+			usleep(10000);
+			if (i % 10 == 0) ioctl(fd, CTFDBG_BP_SYNC);
+		}
+		n += drain();
+		CHECK(sh->done && !sh->result && sh->counter == 300 && n > 1000,
+		      "[%s] 线程在槽位里执行时另一线程 mprotect vDSO，目标不崩溃 (命中 %d, mprotect %d, done=%d err=%d st=%x)",
+		      k ? "影子页" : "硬件", n, (int)sh->counter, sh->done, (int)sh->result, st);
+		del_all();
+		if (sh->done) reap(p);
+	}
+	munmap(fcode, 4096);
+}
+
+/* ---- 大页映射的代码 ---- */
+static uint32_t *hcode;
+static void child_thp(void)
+{
+	wait_go();
+	for (int i = 0; i < 10; i++) sh->result += ((fn_t)hcode)(i);
+	sh->done = 1;
+	for (;;) pause();
+}
+static void test_thp(void)
+{
+	size_t M = 2 << 20;
+	char *raw = mmap(0, 2 * M, 7, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	char *h = (char *)(((uintptr_t)raw + M - 1) & ~(M - 1));
+	struct ctfdbg_vtop t0, t1;
+	uint32_t got[2] = { 0 };
+
+	madvise(h, M, MADV_HUGEPAGE);
+	memset(h, 0, M);
+	hcode = (uint32_t *)(h + 0x154000);
+	hcode[0] = 0x91000400;	/* add x0, x0, #1 */
+	hcode[1] = 0xd65f03c0;	/* ret */
+	__builtin___clear_cache((char *)hcode, (char *)hcode + 8);
+	mprotect(h, M, 5);
+	pid_t p = spawn(child_thp);
+	t0 = t1 = (struct ctfdbg_vtop){ .pid = p, .vaddr = (uintptr_t)hcode };
+	ioctl(fd, CTFDBG_VTOP, &t0);
+	int r = add_bp(p, CTFDBG_BP_X, (uintptr_t)hcode, 4, CTFDBG_BPF_SHADOW, NULL);
+	ioctl(fd, CTFDBG_VTOP, &t1);
+	sh->go = 1;
+	wait_done(3000);
+	int n = drain();
+	if (t0.map_size != M)
+		printf("  注意: 本内核没给出大页 (map_size=%llu)\n", (unsigned long long)t0.map_size);
+	CHECK(!r && n == 10 && sh->result == 55 && t1.map_size == 4096 &&
+	      rd(CTFDBG_READ_MEM, p, (uintptr_t)hcode, got, 8) == 8 && got[0] == 0x91000400,
+	      "大页映射的代码上下影子页断点 (%lluK -> %lluK, n=%d)", (unsigned long long)t0.map_size >> 10,
+	      (unsigned long long)t1.map_size >> 10, n);
+	del_all();
+	reap(p);
+	munmap(raw, 2 * M);
 }
 
 /* ---- 条件、采集、mmap 缓冲 ---- */
@@ -1434,6 +1585,20 @@ static void test_filter(void)
 		.cond = { { .reg = 0, .op = CTFDBG_CMP_GT, .value = 1000 } } };
 	j = run_calls(&b, NULL);
 	CHECK(n == 49 && m == 100 && k == 0 && j == 0, "[%s] 位测试/!=/pc 条件 %d，按线程过滤 %d/%d，条件不成立时不停住 (%d)", kind, n, m, k, j);
+
+	pid_t q = spawn(child_calls);
+	b = (struct ctfdbg_bp){ .pid = q, .type = CTFDBG_BP_X, .addr = (uintptr_t)target_fn, .ncond = 1,
+		.cond = { { .reg = 0, .op = CTFDBG_CMP_LT, .value = 10 } } };
+	n = add_bp_ex(&b);
+	sh->go = 1;
+	wait_done(5000);
+	struct ctfdbg_bp_stat st = { .id = b.id }, st2 = { .id = b.id + 1000 };
+	n |= ioctl(fd, CTFDBG_BP_STAT, &st);
+	CHECK(!n && st.hits == 100 && st.reported == 10 && !st.unarmed &&
+	      ioctl(fd, CTFDBG_BP_STAT, &st2) == -1 && errno == ENOENT, "[%s] 断点统计：触发 %llu，上报 %llu", kind,
+	      (unsigned long long)st.hits, (unsigned long long)st.reported);
+	del_all();
+	reap(q);
 
 	b = (struct ctfdbg_bp){ .type = CTFDBG_BP_X, .addr = 0x1000, .ncond = 5 };
 	n = add_bp_ex(&b);
@@ -1838,6 +2003,8 @@ int main(int argc, char **argv)
 		test_filter();
 		test_seq(emu_seq, emu_seq_end, 0x3141592653589793ull, "模拟的整数指令");
 		test_ring();
+		test_thp();
+		test_forkxol();
 		test_watch();
 		xflags = 0;
 		test_cli();

@@ -22,6 +22,8 @@ static int (*p_access_vm)(struct mm_struct *, unsigned long, void *, int,
 static long (*p_copy_user)(void *dst, const void __user *src, size_t n);
 static void (*p_hook_on)(struct break_hook *);
 static void (*p_hook_off)(struct break_hook *);
+static void (*p_undef_on)(void *);
+static void (*p_undef_off)(void *);
 static int (*p_mn_reg)(struct mmu_notifier *, struct mm_struct *);
 static void (*p_mn_unreg)(struct mmu_notifier *, struct mm_struct *);
 static struct perf_event * __percpu *p_hw_slots[2];
@@ -94,6 +96,8 @@ int __nocfi sym_init(void)
 	/* 可选：6.17 起移除，见 shadow.c */
 	p_hook_on = (void *)p_lookup("register_user_break_hook");
 	p_hook_off = (void *)p_lookup("unregister_user_break_hook");
+	p_undef_on = (void *)p_lookup("register_undef_hook");
+	p_undef_off = (void *)p_lookup("unregister_undef_hook");
 	return 0;
 }
 
@@ -133,6 +137,18 @@ int __nocfi sym_faultin(struct mm_struct *mm, unsigned long addr)
 long __nocfi sym_copy_user_nofault(void *dst, const void __user *src, size_t n)
 {
 	return p_copy_user(dst, src, n);
+}
+
+/* 仅 5.10 和 6.1 有；hook 是 struct undef_hook */
+bool __nocfi sym_undef_hook(void *hook, bool on)
+{
+	if (!p_undef_on || !p_undef_off)
+		return false;
+	if (on)
+		p_undef_on(hook);
+	else
+		p_undef_off(hook);
+	return true;
 }
 
 bool sym_has_break_hook(void)

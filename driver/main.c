@@ -178,6 +178,7 @@ static long ctfdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		struct ctfdbg_vtop vtop;
 		struct ctfdbg_read read;
 		struct ctfdbg_bp bp;
+		struct ctfdbg_bp_stat stat;
 		__u32 id;
 		__s32 tid;
 	} u;
@@ -217,6 +218,9 @@ static long ctfdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		break;
 	case CTFDBG_BP_SYNC:
 		shadow_sync();
+		break;
+	case CTFDBG_BP_STAT:
+		ret = shadow_stat(s, &u.stat);
 		break;
 	case CTFDBG_CONT:
 		ret = bp_cont(s, u.tid);

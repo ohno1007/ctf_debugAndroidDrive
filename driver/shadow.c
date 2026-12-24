@@ -34,6 +34,7 @@
  *
  * 锁顺序：session.lock -> sh_mutex -> mmap_lock -> sh_lock -> 页表锁
  */
+#include <linux/version.h>
 #include <linux/delay.h>
 #include <linux/kprobes.h>
 #include <linux/pagemap.h>
@@ -45,6 +46,7 @@
 #include <linux/uaccess.h>
 #include <asm/pgtable.h>
 #include <asm/tlbflush.h>
+#include <asm/traps.h>
 
 #include "ctfdbg.h"
 
@@ -103,6 +105,7 @@ struct shadow_bp {
 	u64 serial;			/* 全局唯一，供遍历时续接 */
 	int slot;			/* 预留的槽位，-1 为无 */
 	atomic_t skipped;
+	atomic64_t hits, reported;
 	bool dead;
 };
 
@@ -124,6 +127,7 @@ struct xol {
 	struct insn_plan plan;
 	u64 saved;			/* scratch 的原值 */
 	bool watched;			/* 这条指令的观察点命中已上报 */
+	bool retried;			/* 槽位里的指令已因未定义指令异常重试过 */
 	struct hwbp_supp supp;		/* 在槽位里且 watched，或正原地执行 */
 };
 
@@ -665,8 +669,11 @@ static void report_hits(unsigned long pc, struct pt_regs *regs)
 		if (!next)
 			return;
 		last = next->serial;
-		if (bp_filter(&next->info, &next->skipped, regs))
+		atomic64_inc(&next->hits);
+		if (bp_filter(&next->info, &next->skipped, regs)) {
+			atomic64_inc(&next->reported);
 			bp_report(next->s, &next->info, pc, &next->dead, regs);
+		}
 		kref_put(&next->ref, shadow_bp_free);
 	}
 }
@@ -690,9 +697,12 @@ static void report_watches(struct deferred *d, struct pt_regs *regs)
 		spin_unlock(&sh_lock);
 		if (!found)
 			continue;
-		if (bp_filter(&found->info, &found->skipped, regs))
+		atomic64_inc(&found->hits);
+		if (bp_filter(&found->info, &found->skipped, regs)) {
+			atomic64_inc(&found->reported);
 			bp_report(found->s, &found->info, d->watch[i].addr,
 				  &found->dead, regs);
+		}
 		kref_put(&found->ref, shadow_bp_free);
 	}
 }
@@ -1058,6 +1068,66 @@ static int on_sig_fault(struct kprobe *kp, struct pt_regs *regs)
 	return skip_function(regs, 0);
 }
 
+/*
+ * 槽位所在的副本被卸下(同进程的其他线程 fork、mprotect)后，还在槽位里的线程
+ * 取到的是原页尾部的 0，即未定义指令。返回 true 表示已处理，不必发 SIGILL。
+ */
+static bool handle_undef(struct pt_regs *regs)
+{
+	bool ours = false;
+	struct xol *x;
+
+	spin_lock(&sh_lock);
+	x = xol_at(regs->pc);
+	if (!x)
+		goto out;
+	ours = true;
+	if (regs->pc & 4) {
+		xol_finish(x, regs);	/* 指令已执行完，只是没取到 BRK */
+	} else if (!x->sm->xol->shadow) {
+		xol_rewind(x, regs);	/* 回原处，等副本重装后再来 */
+	} else if (!x->retried) {
+		x->retried = true;	/* 副本已装回，再执行一次 */
+	} else {
+		ours = false;		/* 目标的这条指令本来就未定义 */
+	}
+out:
+	spin_unlock(&sh_lock);
+	return ours;
+}
+
+/* do_el0_undef(regs, esr) */
+static int on_el0_undef(struct kprobe *kp, struct pt_regs *regs)
+{
+	struct pt_regs *uregs = (void *)regs->regs[0];
+
+	if (!current->mm || !user_mode(uregs) || !handle_undef(uregs))
+		return 0;
+	return skip_function(regs, 0);
+}
+
+/* 5.10 和 6.1 没有 do_el0_undef，而 do_undefinstr 不允许 kprobe */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0) || \
+    (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0) && \
+     LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0))
+static int on_undef(struct pt_regs *regs, u32 insn)
+{
+	return handle_undef(regs) ? 0 : 1;
+}
+
+static struct undef_hook sh_undef = {
+	.instr_mask = ~0U,
+	.instr_val = 0,
+	.pstate_mask = PSR_MODE_MASK,
+	.pstate_val = PSR_MODE_EL0t,
+	.fn = on_undef,
+};
+#define SH_UNDEF (&sh_undef)
+#else
+#define SH_UNDEF NULL
+#endif
+static bool sh_undef_on;
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
 /* esr 的类型各分支不一(android14-5.15 有回移)，而 CFI 要求类型严格一致 */
 static int __maybe_unused on_break_int(struct pt_regs *regs, unsigned int esr)
@@ -1104,8 +1174,8 @@ static int on_gup(struct kprobe *kp, struct pt_regs *regs)
 	return 0;
 }
 
-/* 依次为：BRK、信号、GUP、缺页、推测缺页(仅 5.10 GKI) */
-static struct kprobe sh_kps[5];
+/* 依次为：BRK、信号、GUP、缺页、推测缺页(仅 5.10 GKI)、未定义指令 */
+static struct kprobe sh_kps[6];
 
 static int hook_one(int i, const char *symbol, kprobe_pre_handler_t fn)
 {
@@ -1134,6 +1204,9 @@ static void unhook_all(void)
 	}
 	if (sym_has_break_hook())
 		sym_break_hook(&sh_hook, false);
+	if (sh_undef_on)
+		sym_undef_hook(SH_UNDEF, false);
+	sh_undef_on = false;
 }
 
 static int hooks_install(void)
@@ -1155,6 +1228,10 @@ static int hooks_install(void)
 			       on_mm_fault);
 	if (!ret && sym_exists("__handle_speculative_fault"))
 		ret = hook_one(4, "__handle_speculative_fault", on_spec_fault);
+	if (!ret && sym_exists("do_el0_undef"))
+		ret = hook_one(5, "do_el0_undef", on_el0_undef);
+	else if (!ret && SH_UNDEF)
+		sh_undef_on = sym_undef_hook(SH_UNDEF, true);
 	if (ret)
 		unhook_all();
 	return ret;
@@ -1175,6 +1252,24 @@ static void hooks_remove(void)
 
 /* ---- 安装，持有 sh_mutex ---- */
 
+/* THP 映射的代码先拆成 4K 映射，做法与 uprobes 相同。持有 mmap 读锁 */
+static bool split_huge(struct mm_struct *mm, unsigned long va)
+{
+	unsigned int flags = FOLL_SPLIT_PMD | FOLL_FORCE;
+	struct page *page;
+	long n;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0)
+	n = get_user_pages_remote(mm, va, 1, flags, &page, NULL);
+#else
+	n = get_user_pages_remote(mm, va, 1, flags, &page, NULL, NULL);
+#endif
+	if (n != 1)
+		return false;
+	put_page(page);
+	return true;
+}
+
 static int arm(struct shadow_page *sp, bool faultin)
 {
 	struct shadow_mm *sm = sp->sm;
@@ -1185,6 +1280,7 @@ static int arm(struct shadow_page *sp, bool faultin)
 	spinlock_t *ptl;
 	pte_t *ptep, pte;
 	struct insn_plan plan;
+	bool split = false;
 	int i, ret;
 
 	if (!mmget_not_zero(mm))
@@ -1211,6 +1307,7 @@ static int arm(struct shadow_page *sp, bool faultin)
 	if (vma->vm_flags & (VM_IO | VM_PFNMAP | VM_MIXEDMAP | VM_HUGETLB | VM_MTE))
 		goto out_unlock;
 
+retry:
 	spin_lock(&sh_lock);
 	ret = -EAGAIN;
 	/* 映射正在被内核修改时不能插手 */
@@ -1220,7 +1317,13 @@ static int arm(struct shadow_page *sp, bool faultin)
 	ptep = pte_lock(mm, sp->va, &ptl);
 	if (!ptep) {
 		ret = -EOPNOTSUPP;	/* 大页或尚无页表 */
-		goto out_sh;
+		if (split)
+			goto out_sh;
+		spin_unlock(&sh_lock);
+		split = true;
+		if (split_huge(mm, sp->va))
+			goto retry;
+		goto out_unlock;
 	}
 	pte = READ_ONCE(*ptep);
 	if (!pte_present(pte) || pte_special(pte) ||
@@ -1568,6 +1671,24 @@ int shadow_del(struct session *s, u32 id)
 	}
 	mutex_unlock(&sh_mutex);
 	return ret;
+}
+
+int shadow_stat(struct session *s, struct ctfdbg_bp_stat *st)
+{
+	struct shadow_bp *b;
+
+	if (!st->id)
+		return -EINVAL;
+	mutex_lock(&sh_mutex);
+	b = find_bp(s, st->id);
+	if (b) {
+		st->reserved = 0;
+		st->hits = atomic64_read(&b->hits);
+		st->reported = atomic64_read(&b->reported);
+		st->unarmed = b->sp ? 0 : atomic_read(&b->hw.unarmed);
+	}
+	mutex_unlock(&sh_mutex);
+	return b ? 0 : -ENOENT;
 }
 
 /* 会话关闭且已无任何断点时卸下挂接点。较慢，所以不在每次删除断点时做 */

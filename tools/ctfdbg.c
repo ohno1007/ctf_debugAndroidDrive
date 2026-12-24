@@ -594,6 +594,38 @@ static int bp_type(const char *s, struct ctfdbg_bp *bp)
 	return 0;
 }
 
+static uint32_t bp_ids[64];
+static int bp_warned[64], nbps;
+
+/* 目标自己占满调试寄存器时，硬件断点会漏，要让用户知道 */
+static void check_unarmed(void)
+{
+	int i;
+
+	for (i = 0; i < nbps; i++) {
+		struct ctfdbg_bp_stat st = { .id = bp_ids[i] };
+
+		if (bp_warned[i] || ioctl(fd, CTFDBG_BP_STAT, &st) || !st.unarmed)
+			continue;
+		bp_warned[i] = 1;
+		printf("警告: bp%u 有时装不上——目标自己占满了调试寄存器，命中会漏。"
+		       "执行断点可改用 x\n", st.id);
+	}
+}
+
+static void print_stats(void)
+{
+	int i;
+
+	for (i = 0; i < nbps; i++) {
+		struct ctfdbg_bp_stat st = { .id = bp_ids[i] };
+
+		if (!ioctl(fd, CTFDBG_BP_STAT, &st))
+			printf("bp%u: 触发 %llu 次，上报 %llu 次\n", st.id,
+			       (ull)st.hits, (ull)st.reported);
+	}
+}
+
 static void add_one(struct ctfdbg_bp *bp)
 {
 	if (ioctl(fd, CTFDBG_BP_ADD, bp)) {
@@ -606,6 +638,8 @@ static void add_one(struct ctfdbg_bp *bp)
 			fprintf(stderr, "不支持该进程(32 位或无 vDSO)\n");
 		die("BP_ADD");
 	}
+	if (nbps < 64)
+		bp_ids[nbps++] = bp->id;
 	printf("bp%u %s%s @ %llx", bp->id, type_str(bp->type),
 	       bp->type != CTFDBG_BP_X ? "" :
 	       bp->flags & CTFDBG_BPF_SHADOW ? "(影子页)" : "(硬件)",
@@ -689,6 +723,7 @@ static int cmd_bp(int pid, int argc, char **argv)
 			}
 			if (ioctl(fd, CTFDBG_BP_SYNC))
 				perror("BP_SYNC");
+			check_unarmed();
 		}
 		if (head == ring->tail) {
 			if (poll(&pfd, 1, 200) < 0)
@@ -704,6 +739,7 @@ static int cmd_bp(int pid, int argc, char **argv)
 		if (ev.stopped && prompt(pid, &ev))
 			break;
 	}
+	print_stats();
 	return 0;	/* 关闭 fd 时驱动会移除断点并放行所有线程 */
 bad:
 	fprintf(stderr, "断点参数有误: %s\n", i < argc ? argv[i] : "缺少断点");

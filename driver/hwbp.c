@@ -18,6 +18,7 @@
  *
  * wp_lock 在关中断的调度路径上获取，持有期间不能调用任何可能唤醒线程的函数。
  */
+#include <linux/version.h>
 #include <linux/hw_breakpoint.h>
 #include <linux/percpu.h>
 #include <linux/sched.h>
@@ -34,6 +35,7 @@ struct cpu_state {
 	struct mm_struct *mm;		/* 当前为谁安装，NULL 为无 */
 	u64 gen;
 	unsigned long place;		/* 正在原地执行的指令地址，0 为无 */
+	int nperf[2];			/* 上次安装时目标自己的 perf 断点数 */
 	struct perf_event *ev[2][16];	/* [是否观察点][寄存器号] */
 };
 
@@ -99,8 +101,37 @@ static void cpu_clear(struct cpu_state *c)
 	c->place = 0;
 }
 
-/* 从高到低找空闲寄存器；内核自己是从低到高 */
-static void cpu_set(struct cpu_state *c, struct hwbp *w)
+/*
+ * 该线程自己的 perf 断点里会装到本 CPU 上的个数，[0] 执行 [1] 观察点。调度时
+ * perf 在我们之后才安装，得先给它们留出寄存器，否则被挤掉的是目标自己的断点。
+ */
+static void count_perf(struct task_struct *task, int n[2])
+{
+	struct perf_event_context *ctx;
+	struct perf_event *ev;
+	unsigned long flags;
+
+	n[0] = n[1] = 0;
+	rcu_read_lock();
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+	ctx = rcu_dereference(task->perf_event_ctxp);
+#else
+	ctx = rcu_dereference(task->perf_event_ctxp[perf_sw_context]);
+#endif
+	if (ctx) {
+		raw_spin_lock_irqsave(&ctx->lock, flags);
+		list_for_each_entry(ev, &ctx->event_list, event_entry)
+			if (ev->attr.type == PERF_TYPE_BREAKPOINT &&
+			    ev->state >= PERF_EVENT_STATE_INACTIVE &&
+			    (ev->cpu < 0 || ev->cpu == smp_processor_id()))
+				n[ev->attr.bp_type != HW_BREAKPOINT_X]++;
+		raw_spin_unlock_irqrestore(&ctx->lock, flags);
+	}
+	rcu_read_unlock();
+}
+
+/* 从高到低找空闲寄存器；内核自己是从低到高。budget 是还能占用的个数 */
+static void cpu_set(struct cpu_state *c, struct hwbp *w, int budget[2])
 {
 	struct perf_event **slots = sym_hw_slots(w->wp);
 	struct perf_event *ev = &w->ev[smp_processor_id()];
@@ -110,8 +141,13 @@ static void cpu_set(struct cpu_state *c, struct hwbp *w)
 	for (i = sym_num_hw(w->wp) - 1; i >= 0; i--)
 		if (!slots[i])
 			break;
-	if (i < 0)
-		return;		/* 目标自己占满了 */
+	if (budget[w->wp] <= 0)
+		i = -1;
+	if (i < 0) {
+		atomic_inc(&w->unarmed);	/* 目标自己占满了 */
+		return;
+	}
+	budget[w->wp]--;
 	slots[i] = ev;
 	c->ev[w->wp][i] = ev;
 	sym_debug_monitors(true);
@@ -151,6 +187,7 @@ static void reconcile(struct task_struct *task)
 	struct cpu_state *c = this_cpu_ptr(&cpu_state);
 	struct mm_struct *mm = NULL;
 	unsigned long place = 0;
+	int nperf[2] = { 0, 0 }, budget[2];
 	struct hwbp_supp *p;
 	struct hwbp *w;
 
@@ -168,15 +205,23 @@ static void reconcile(struct task_struct *task)
 				else
 					p->place = PLACE_EXPIRED;
 			}
-	if (c->mm != mm || (mm && c->gen != wp_gen)) {
+	if (mm)
+		count_perf(task, nperf);
+	if (c->mm != mm || (mm && (c->gen != wp_gen ||
+				   c->nperf[0] != nperf[0] ||
+				   c->nperf[1] != nperf[1]))) {
 		cpu_clear(c);
 		if (!mm)
 			return;
+		budget[0] = sym_num_hw(false) - nperf[0];
+		budget[1] = sym_num_hw(true) - nperf[1];
 		list_for_each_entry(w, &wp_list, node)
 			if (w->mm == mm)
-				cpu_set(c, w);
+				cpu_set(c, w, budget);
 		c->mm = mm;
 		c->gen = wp_gen;
+		c->nperf[0] = nperf[0];
+		c->nperf[1] = nperf[1];
 	}
 	if (mm && c->place != place)
 		cpu_place(c, place);

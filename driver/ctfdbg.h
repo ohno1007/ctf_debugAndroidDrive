@@ -69,6 +69,7 @@ int sym_mmap_read_lock_killable(struct mm_struct *mm);
 bool sym_exists(const char *name);
 int sym_faultin(struct mm_struct *mm, unsigned long addr);
 long sym_copy_user_nofault(void *dst, const void __user *src, size_t n);
+bool sym_undef_hook(void *hook, bool on);
 bool sym_has_break_hook(void);
 void sym_break_hook(struct break_hook *hook, bool on);
 int sym_mn_register(struct mmu_notifier *mn, struct mm_struct *mm);
@@ -126,6 +127,7 @@ struct hwbp {
 	struct mm_struct *mm;
 	bool wp;			/* 观察点，否则为执行断点 */
 	struct perf_event *ev;		/* 占位事件，每 CPU 一个；未安装为 NULL */
+	atomic_t unarmed;		/* 寄存器被占满而没装上的次数 */
 };
 
 struct hwbp_supp {
@@ -155,6 +157,7 @@ bool hwbp_place_pending(struct hwbp_supp *p, struct pt_regs *regs);
 int shadow_add(struct session *s, struct ctfdbg_bp *a, struct mm_struct *mm);
 int shadow_del(struct session *s, u32 id);
 void shadow_sync(void);
+int shadow_stat(struct session *s, struct ctfdbg_bp_stat *st);
 void shadow_release(void);
 struct page *shadow_orig_page(struct mm_struct *mm, unsigned long va);
 

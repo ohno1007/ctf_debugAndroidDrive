@@ -189,6 +189,18 @@ struct ctfdbg_ring {
 	__aligned_u64 lost;
 };
 
+struct ctfdbg_bp_stat {
+	__u32 id;
+	__u32 reserved;
+	__aligned_u64 hits;	/* 触发次数，含条件不成立的 */
+	__aligned_u64 reported;	/* 其中上报了的 */
+	/*
+	 * 硬件断点和观察点：线程上 CPU 时因调试寄存器被目标自己占满而没能装上
+	 * 的次数。非 0 说明有命中被漏掉
+	 */
+	__aligned_u64 unarmed;
+};
+
 #define CTFDBG_IOC		0xCD
 #define CTFDBG_GET_INFO		_IOR(CTFDBG_IOC, 0, struct ctfdbg_info)
 #define CTFDBG_GET_MAPS		_IOWR(CTFDBG_IOC, 1, struct ctfdbg_maps)
@@ -200,5 +212,6 @@ struct ctfdbg_ring {
 #define CTFDBG_BP_DEL		_IOW(CTFDBG_IOC, 7, __u32)	/* id，0 = 全部 */
 #define CTFDBG_BP_SYNC		_IO(CTFDBG_IOC, 8)		/* 重装失效的影子页 */
 #define CTFDBG_CONT		_IOW(CTFDBG_IOC, 9, __s32)	/* tid，0 = 全部 */
+#define CTFDBG_BP_STAT		_IOWR(CTFDBG_IOC, 10, struct ctfdbg_bp_stat)
 
 #endif
