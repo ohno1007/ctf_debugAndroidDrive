@@ -387,8 +387,8 @@ static int cmd_bp(int pid, int argc, char **argv)
 		printf("bp%u %s @ %llx，长度 %u，作用于所有线程，Ctrl-C 结束\n",
 		       bp.id, type_str(bp.type), (ull)bp.addr, bp.len);
 	else
-		printf("bp%u %s(硬件) @ %llx，已装到 %u 个线程，Ctrl-C 结束\n",
-		       bp.id, type_str(bp.type), (ull)bp.addr, bp.threads);
+		printf("bp%u exec(硬件) @ %llx，Ctrl-C 结束\n", bp.id,
+		       (ull)bp.addr);
 	fflush(stdout);
 
 	while (!quit && (!max || seen < max)) {
@@ -396,7 +396,7 @@ static int cmd_bp(int pid, int argc, char **argv)
 
 		if (n < 0)
 			break;
-		/* 定期给新线程补装 perf 断点、重装失效的影子页，事件密集时也不能停 */
+		/* 定期重装失效的影子页，事件密集时也不能停 */
 		if (time_ms() - synced >= 200) {
 			synced = time_ms();
 			if (kill(pid, 0) && errno == ESRCH) {
@@ -431,7 +431,7 @@ static int usage(void)
 		"  ctfdbg dump  PID START END FILE          导出一段内存\n"
 		"  ctfdbg dumpso PID MODULE FILE            导出整个模块\n"
 		"  ctfdbg bp    PID x|hx|r|w|rw ADDR [-l LEN] [-s] [-n N]\n"
-		"               x 影子页执行断点  hx perf 硬件执行断点  r/w/rw 观察点\n"
+		"               x 影子页执行断点  hx 硬件执行断点  r/w/rw 观察点\n"
 		"               -s 命中时停住线程  -n 命中 N 次后退出\n"
 		"ADDR 可写成 0x7a00001234 或 libfoo.so+0x1234\n");
 	return 2;

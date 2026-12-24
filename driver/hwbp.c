@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * 观察点的寄存器部分：不注册 perf 事件，由驱动直接写 DBGWVR/DBGWCR。
+ * 硬件执行断点(hx)和观察点的寄存器部分：不注册 perf 事件，由驱动直接写
+ * DBGBVR/DBGBCR 和 DBGWVR/DBGWCR。
  *
  * 目标线程被调度上 CPU 时(sched_switch)写入，换下时清除，所以自动覆盖进程的所有
  * 线程，包括之后新建的，也不影响其他进程。perf 的槽位账本里没有任何记录，目标
  * 自己用 perf 或 ptrace 数槽位看不出差别。
  *
- * 触发后内核只在每 CPU 的 wp_on_reg[] 里找断点，因此写寄存器的同时要在对应位置
+ * 触发后内核只在每 CPU 的 bp_on_reg[]/wp_on_reg[] 里找断点，因此写寄存器的同时要在对应位置
  * 登记一个占位的 perf_event。它只是一块内存，不与 perf 子系统有任何联系，内核
  * 即将把它当真正的事件上报时由 kprobe 截下。登记还有两个好处：内核自己装断点时
  * 会避开该寄存器；内核态以用户权限访问(uaccess)触发时由内核自行越过。
  *
- * 越过触发指令见 shadow.c：指令在 XOL 槽位里执行，期间仅对该线程停用观察点。
+ * 越过触发指令见 shadow.c：指令在内核里模拟或在 XOL 槽位里执行。观察点在此期间
+ * 仅对该线程停用。svc 等无法挪走的指令只能原地执行：对该线程把执行断点临时移到
+ * 下一条指令，触发后再移回(place)。
  *
  * wp_lock 在关中断的调度路径上获取，持有期间不能调用任何可能唤醒线程的函数。
  */
@@ -25,10 +28,13 @@
 
 #include "ctfdbg.h"
 
+#define PLACE_EXPIRED	1UL	/* 不对齐，不会等于任何指令地址 */
+
 struct cpu_state {
 	struct mm_struct *mm;		/* 当前为谁安装，NULL 为无 */
 	u64 gen;
-	struct perf_event *ev[ARM_MAX_WRP];
+	unsigned long place;		/* 正在原地执行的指令地址，0 为无 */
+	struct perf_event *ev[2][16];	/* [是否观察点][寄存器号] */
 };
 
 static DEFINE_PER_CPU(struct cpu_state, cpu_state);
@@ -37,10 +43,12 @@ static LIST_HEAD(wp_list);
 static LIST_HEAD(wp_supp);
 static u64 wp_gen = 1;
 
-static void write_wcr(int i, u64 val)
+static void write_ctrl(bool wp, int i, u64 val)
 {
-	switch (i) {
-#define C(n) case n: write_sysreg(val, dbgwcr##n##_el1); break;
+	switch (i + wp * 16) {
+#define C(n) \
+	case n: write_sysreg(val, dbgbcr##n##_el1); break; \
+	case n + 16: write_sysreg(val, dbgwcr##n##_el1); break;
 	C(0) C(1) C(2) C(3) C(4) C(5) C(6) C(7)
 	C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15)
 #undef C
@@ -48,14 +56,17 @@ static void write_wcr(int i, u64 val)
 	isb();
 }
 
-static void write_wvr(int i, u64 val)
+static void write_addr(bool wp, int i, u64 val)
 {
-	switch (i) {
-#define C(n) case n: write_sysreg(val, dbgwvr##n##_el1); break;
+	switch (i + wp * 16) {
+#define C(n) \
+	case n: write_sysreg(val, dbgbvr##n##_el1); break; \
+	case n + 16: write_sysreg(val, dbgwvr##n##_el1); break;
 	C(0) C(1) C(2) C(3) C(4) C(5) C(6) C(7)
 	C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15)
 #undef C
 	}
+	isb();
 }
 
 /* 只用来辨认占位事件，不会被调用 */
@@ -68,40 +79,70 @@ static void placeholder(struct perf_event *pe, struct perf_sample_data *data,
 
 static void cpu_clear(struct cpu_state *c)
 {
-	struct perf_event **slots = sym_wp_slots();
-	int i;
+	struct perf_event **slots;
+	int wp, i;
 
-	for (i = 0; i < ARM_MAX_WRP; i++) {
-		if (!c->ev[i])
-			continue;
-		if (slots[i] == c->ev[i]) {
-			write_wcr(i, 0);
-			slots[i] = NULL;
+	for (wp = 0; wp < 2; wp++) {
+		slots = sym_hw_slots(wp);
+		for (i = 0; i < 16; i++) {
+			if (!c->ev[wp][i])
+				continue;
+			if (slots[i] == c->ev[wp][i]) {
+				write_ctrl(wp, i, 0);
+				slots[i] = NULL;
+			}
+			c->ev[wp][i] = NULL;
+			sym_debug_monitors(false);
 		}
-		c->ev[i] = NULL;
-		sym_debug_monitors(false);
 	}
 	c->mm = NULL;
+	c->place = 0;
 }
 
 /* 从高到低找空闲寄存器；内核自己是从低到高 */
-static void cpu_set(struct cpu_state *c, struct watch_hw *w)
+static void cpu_set(struct cpu_state *c, struct hwbp *w)
 {
-	struct perf_event **slots = sym_wp_slots();
+	struct perf_event **slots = sym_hw_slots(w->wp);
 	struct perf_event *ev = &w->ev[smp_processor_id()];
 	struct arch_hw_breakpoint *info = counter_arch_bp(ev);
 	int i;
 
-	for (i = sym_num_wrps() - 1; i >= 0; i--)
+	for (i = sym_num_hw(w->wp) - 1; i >= 0; i--)
 		if (!slots[i])
 			break;
 	if (i < 0)
 		return;		/* 目标自己占满了 */
 	slots[i] = ev;
-	c->ev[i] = ev;
+	c->ev[w->wp][i] = ev;
 	sym_debug_monitors(true);
-	write_wvr(i, info->address);
-	write_wcr(i, encode_ctrl_reg(info->ctrl));
+	write_addr(w->wp, i, info->address);
+	write_ctrl(w->wp, i, encode_ctrl_reg(info->ctrl));
+}
+
+/* 把地址为 place 的执行断点移到下一条指令，并还原先前移走的 */
+static void cpu_place(struct cpu_state *c, unsigned long place)
+{
+	u64 addr;
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		if (!c->ev[0][i])
+			continue;
+		addr = counter_arch_bp(c->ev[0][i])->address;
+		if (addr == c->place || addr == place)
+			write_addr(false, i, addr == place ? addr + 4 : addr);
+	}
+	c->place = place;
+}
+
+/*
+ * 原地执行是否还没结束。没有跳到下一条指令的情形(sigreturn、execve、异常)
+ * 靠这里发现；orig_x0 在系统调用入口必被覆盖。
+ */
+bool hwbp_place_pending(struct hwbp_supp *p, struct pt_regs *regs)
+{
+	return regs->pc == p->place &&
+	       (!p->svc || regs->orig_x0 == HWBP_SVC_MARK);
 }
 
 /* 让本 CPU 的寄存器与即将运行的线程相符 */
@@ -109,8 +150,9 @@ static void reconcile(struct task_struct *task)
 {
 	struct cpu_state *c = this_cpu_ptr(&cpu_state);
 	struct mm_struct *mm = NULL;
-	struct watch_supp *p;
-	struct watch_hw *w;
+	unsigned long place = 0;
+	struct hwbp_supp *p;
+	struct hwbp *w;
 
 	if (!(task->flags & PF_KTHREAD))
 		list_for_each_entry(w, &wp_list, node)
@@ -118,18 +160,26 @@ static void reconcile(struct task_struct *task)
 				mm = w->mm;
 	if (mm)
 		list_for_each_entry(p, &wp_supp, node)
-			if (p->task == task)
-				mm = NULL;
-	if (c->mm == mm && (!mm || c->gen == wp_gen))
-		return;
-	cpu_clear(c);
-	if (!mm)
-		return;
-	list_for_each_entry(w, &wp_list, node)
-		if (w->mm == mm)
-			cpu_set(c, w);
-	c->mm = mm;
-	c->gen = wp_gen;
+			if (p->task == task) {
+				if (!p->place)
+					mm = NULL;
+				else if (hwbp_place_pending(p, task_pt_regs(task)))
+					place = p->place;
+				else
+					p->place = PLACE_EXPIRED;
+			}
+	if (c->mm != mm || (mm && c->gen != wp_gen)) {
+		cpu_clear(c);
+		if (!mm)
+			return;
+		list_for_each_entry(w, &wp_list, node)
+			if (w->mm == mm)
+				cpu_set(c, w);
+		c->mm = mm;
+		c->gen = wp_gen;
+	}
+	if (mm && c->place != place)
+		cpu_place(c, place);
 }
 
 /* ---- 挂接点 ---- */
@@ -171,16 +221,20 @@ static void refresh_all(void)
 /* 调试异常上下文。返回 true 表示这是我们的占位事件 */
 static bool on_event(struct perf_event *ev)
 {
-	struct watch_hw *w;
+	struct pt_regs *regs = task_pt_regs(current);
+	struct hwbp *w;
 
 	if (ev->overflow_handler != placeholder)
 		return false;
 	w = ev->overflow_handler_context;
-	if (current->mm == w->mm)
-		shadow_watch_hit(w, counter_arch_bp(ev)->trigger,
-				 task_pt_regs(current));
-	else
+	if (current->mm != w->mm)
 		refresh(NULL);		/* 刚执行过 execve */
+	else if (w->wp)
+		shadow_watch_hit(w, counter_arch_bp(ev)->trigger, regs);
+	else if (regs->pc == counter_arch_bp(ev)->address)
+		shadow_exec_hit(regs);
+	else
+		shadow_place_done();	/* 原地执行结束，移回原地址 */
 	return true;
 }
 
@@ -212,7 +266,7 @@ static int hook(struct kprobe *kp, const char *name, kprobe_pre_handler_t fn)
 	ret = sym_register_kprobe(kp);
 	if (ret) {
 		kp->addr = NULL;
-		pr_err("watch hooks failed on %s: %d\n", name, ret);
+		pr_err("hwbp hooks failed on %s: %d\n", name, ret);
 	}
 	return ret;
 }
@@ -246,8 +300,8 @@ static int hooks_on(void)
 
 /* ---- 供 shadow.c 调用 ---- */
 
-/* 已没有观察点时调用，可睡眠 */
-void watch_hw_release(void)
+/* 已没有硬件断点时调用，可睡眠 */
+void hwbp_release(void)
 {
 	if (!hooked)
 		return;
@@ -259,32 +313,42 @@ void watch_hw_release(void)
 	hooked = false;
 }
 
-int watch_hw_add(struct watch_hw *w, struct mm_struct *mm,
+int hwbp_add(struct hwbp *w, struct mm_struct *mm,
 		 const struct ctfdbg_bp *a)
 {
 	struct arch_hw_breakpoint info = {
-		.address = a->addr & ~7ULL,
 		.ctrl = {
-			.len = ((1U << a->len) - 1) << (a->addr & 7),
-			.type = (a->type & CTFDBG_BP_R ? ARM_BREAKPOINT_LOAD : 0) |
-				(a->type & CTFDBG_BP_W ? ARM_BREAKPOINT_STORE : 0),
 			.privilege = AARCH64_BREAKPOINT_EL0,
 			.enabled = 1,
 		},
 	};
-	struct watch_hw *o;
+	struct hwbp *o;
+	u32 type;
 	int i, n = 0, ret;
 
 	ret = hooks_on();
 	if (ret)
 		return ret;
+	w->wp = a->type != CTFDBG_BP_X;
+	if (w->wp) {
+		info.address = a->addr & ~7ULL;
+		info.ctrl.len = ((1U << a->len) - 1) << (a->addr & 7);
+		info.ctrl.type =
+			(a->type & CTFDBG_BP_R ? ARM_BREAKPOINT_LOAD : 0) |
+			(a->type & CTFDBG_BP_W ? ARM_BREAKPOINT_STORE : 0);
+		type = (a->type & CTFDBG_BP_R ? HW_BREAKPOINT_R : 0) |
+		       (a->type & CTFDBG_BP_W ? HW_BREAKPOINT_W : 0);
+	} else {
+		info.address = a->addr;
+		info.ctrl.len = ARM_BREAKPOINT_LEN_4;
+		info.ctrl.type = ARM_BREAKPOINT_EXECUTE;
+		type = HW_BREAKPOINT_X;
+	}
 	w->ev = kcalloc(nr_cpu_ids, sizeof(*w->ev), GFP_KERNEL);
 	if (!w->ev)
 		return -ENOMEM;
 	for (i = 0; i < nr_cpu_ids; i++) {
-		w->ev[i].attr.bp_type =
-			(a->type & CTFDBG_BP_R ? HW_BREAKPOINT_R : 0) |
-			(a->type & CTFDBG_BP_W ? HW_BREAKPOINT_W : 0);
+		w->ev[i].attr.bp_type = type;
 		w->ev[i].overflow_handler = placeholder;
 		w->ev[i].overflow_handler_context = w;
 		*counter_arch_bp(&w->ev[i]) = info;
@@ -293,8 +357,8 @@ int watch_hw_add(struct watch_hw *w, struct mm_struct *mm,
 
 	raw_spin_lock_irq(&wp_lock);
 	list_for_each_entry(o, &wp_list, node)
-		n += o->mm == mm;
-	if (n >= sym_num_wrps()) {
+		n += o->mm == mm && o->wp == w->wp;
+	if (n >= sym_num_hw(w->wp)) {
 		ret = -ENOSPC;
 	} else {
 		list_add_tail(&w->node, &wp_list);
@@ -311,7 +375,7 @@ int watch_hw_add(struct watch_hw *w, struct mm_struct *mm,
 }
 
 /* 返回后不会再有对 w 的触发 */
-void watch_hw_del(struct watch_hw *w)
+void hwbp_del(struct hwbp *w)
 {
 	if (!w->ev)
 		return;
@@ -329,14 +393,14 @@ void watch_hw_del(struct watch_hw *w)
  * 这一项的结果覆盖。指令在槽位里执行时要一并停用，否则会多计一次。
  * 途中被换下 CPU 时 perf 会自己重装，所以只需还原本 CPU 上仍在位的。
  */
-static void mute_foreign(struct watch_supp *p, unsigned long addr)
+static void mute_foreign(struct hwbp_supp *p, unsigned long addr)
 {
-	struct perf_event **slots = sym_wp_slots();
+	struct perf_event **slots = sym_hw_slots(true);
 	struct arch_hw_breakpoint *info;
 	int i;
 
 	p->cpu = smp_processor_id();
-	for (i = 0; i < sym_num_wrps(); i++) {
+	for (i = 0; i < sym_num_hw(true); i++) {
 		p->foreign[i] = NULL;
 		if (!slots[i] || slots[i]->overflow_handler == placeholder)
 			continue;
@@ -346,24 +410,24 @@ static void mute_foreign(struct watch_supp *p, unsigned long addr)
 		    !(info->ctrl.len & (1U << (addr & 7))))
 			continue;
 		p->foreign[i] = slots[i];
-		write_wcr(i, 0);
+		write_ctrl(true, i, 0);
 	}
 }
 
-static void unmute_foreign(struct watch_supp *p)
+static void unmute_foreign(struct hwbp_supp *p)
 {
-	struct perf_event **slots = sym_wp_slots();
+	struct perf_event **slots = sym_hw_slots(true);
 	int i;
 
 	if (p->cpu != smp_processor_id())
 		return;
-	for (i = 0; i < sym_num_wrps(); i++)
+	for (i = 0; i < sym_num_hw(true); i++)
 		if (p->foreign[i] && slots[i] == p->foreign[i])
-			write_wcr(i, encode_ctrl_reg(counter_arch_bp(slots[i])->ctrl));
+			write_ctrl(true, i, encode_ctrl_reg(counter_arch_bp(slots[i])->ctrl));
 }
 
-/* 对一个线程停用或恢复观察点。addr 为触发地址，没有则为 0 */
-void watch_suppress(struct watch_supp *p, struct task_struct *task, bool on,
+/* 对一个线程停用或恢复全部硬件断点。addr 为触发地址，没有则为 0 */
+void hwbp_suppress(struct hwbp_supp *p, struct task_struct *task, bool on,
 		    unsigned long addr)
 {
 	unsigned long flags;
@@ -373,6 +437,7 @@ void watch_suppress(struct watch_supp *p, struct task_struct *task, bool on,
 	raw_spin_lock_irqsave(&wp_lock, flags);
 	p->on = on;
 	p->task = task;
+	p->place = 0;
 	if (on)
 		list_add(&p->node, &wp_supp);
 	else
@@ -384,5 +449,22 @@ void watch_suppress(struct watch_supp *p, struct task_struct *task, bool on,
 		else if (!on)
 			unmute_foreign(p);
 	}
+	raw_spin_unlock_irqrestore(&wp_lock, flags);
+}
+
+/* 当前线程将在 regs->pc 原地执行一条指令。用 hwbp_suppress(.., false, 0) 结束 */
+void hwbp_place(struct hwbp_supp *p, struct pt_regs *regs, bool svc)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&wp_lock, flags);
+	p->on = true;
+	p->task = current;
+	p->place = regs->pc;
+	p->svc = svc;
+	if (svc)
+		regs->orig_x0 = HWBP_SVC_MARK;
+	list_add(&p->node, &wp_supp);
+	reconcile(current);
 	raw_spin_unlock_irqrestore(&wp_lock, flags);
 }

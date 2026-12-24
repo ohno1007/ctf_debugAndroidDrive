@@ -29,7 +29,7 @@ static u64 reg(struct pt_regs *regs, u32 n)
 	return n == 31 ? 0 : regs->regs[n];
 }
 
-u64 next_pc(struct pt_regs *regs, u32 insn)
+static u64 next_pc(struct pt_regs *regs, u32 insn)
 {
 	u64 pc = regs->pc, val;
 	bool taken;

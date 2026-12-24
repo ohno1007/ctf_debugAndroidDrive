@@ -14,11 +14,6 @@
 
 static unsigned long (*p_lookup)(const char *name);
 static long (*p_copy)(void *dst, const void *src, size_t n);
-static struct perf_event *(*p_register)(struct perf_event_attr *,
-					perf_overflow_handler_t, void *,
-					struct task_struct *);
-static int (*p_modify)(struct perf_event *, struct perf_event_attr *);
-static void (*p_unregister)(struct perf_event *);
 static int (*p_twork)(struct task_struct *, struct callback_head *,
 		      enum task_work_notify_mode);
 static void (*p_sync_tasks)(void);
@@ -29,11 +24,11 @@ static void (*p_hook_on)(struct break_hook *);
 static void (*p_hook_off)(struct break_hook *);
 static int (*p_mn_reg)(struct mmu_notifier *, struct mm_struct *);
 static void (*p_mn_unreg)(struct mmu_notifier *, struct mm_struct *);
-static struct perf_event * __percpu *p_wp_slots;
+static struct perf_event * __percpu *p_hw_slots[2];
 static int (*p_bp_slots)(int type);
 static void (*p_dbg_on)(enum dbg_active_el);
 static void (*p_dbg_off)(enum dbg_active_el);
-static int num_wrps;
+static int num_hw[2];
 static int (*p_kp_reg)(struct kprobe *);
 static void (*p_kp_unreg)(struct kprobe *);
 static void (*p_sync_icache)(pte_t);
@@ -73,15 +68,13 @@ int __nocfi sym_init(void)
 	unregister_kretprobe(&rp);
 
 	if (find("copy_from_kernel_nofault", &p_copy) ||
-	    find("register_user_hw_breakpoint", &p_register) ||
-	    find("modify_user_hw_breakpoint", &p_modify) ||
-	    find("unregister_hw_breakpoint", &p_unregister) ||
 	    find("task_work_add", &p_twork) ||
 	    find("access_remote_vm", &p_access_vm) ||
 	    find("copy_from_user_nofault", &p_copy_user) ||
 	    find("mmu_notifier_register", &p_mn_reg) ||
 	    find("mmu_notifier_unregister", &p_mn_unreg) ||
-	    find("wp_on_reg", &p_wp_slots) ||
+	    find("bp_on_reg", &p_hw_slots[0]) ||
+	    find("wp_on_reg", &p_hw_slots[1]) ||
 	    find("hw_breakpoint_slots", &p_bp_slots) ||
 	    find("enable_debug_monitors", &p_dbg_on) ||
 	    find("disable_debug_monitors", &p_dbg_off) ||
@@ -92,7 +85,8 @@ int __nocfi sym_init(void)
 	    find("down_read_killable", &p_down_read_killable))
 		return -ENOENT;
 
-	num_wrps = p_bp_slots(TYPE_DATA);
+	num_hw[0] = p_bp_slots(TYPE_INST);
+	num_hw[1] = p_bp_slots(TYPE_DATA);
 
 	/* 可选：没有 CONFIG_TASKS_RCU 时不存在 */
 	p_sync_tasks = (void *)p_lookup("synchronize_rcu_tasks");
@@ -106,23 +100,6 @@ int __nocfi sym_init(void)
 long __nocfi sym_copy_nofault(void *dst, const void *src, size_t n)
 {
 	return p_copy(dst, src, n);
-}
-
-struct perf_event *__nocfi sym_bp_register(struct perf_event_attr *attr,
-					   perf_overflow_handler_t handler,
-					   void *ctx, struct task_struct *task)
-{
-	return p_register(attr, handler, ctx, task);
-}
-
-int __nocfi sym_bp_modify(struct perf_event *pe, struct perf_event_attr *attr)
-{
-	return p_modify(pe, attr);
-}
-
-void __nocfi sym_bp_unregister(struct perf_event *pe)
-{
-	p_unregister(pe);
 }
 
 int __nocfi sym_task_work_add(struct task_struct *task,
@@ -206,15 +183,15 @@ int __nocfi sym_mmap_read_lock_killable(struct mm_struct *mm)
 	return p_down_read_killable(&mm->mmap_lock);
 }
 
-/* 本 CPU 的观察点寄存器登记表，调用者须关抢占 */
-struct perf_event **sym_wp_slots(void)
+/* 本 CPU 的执行断点或观察点寄存器登记表，调用者须关抢占 */
+struct perf_event **sym_hw_slots(bool wp)
 {
-	return this_cpu_ptr(p_wp_slots);
+	return this_cpu_ptr(p_hw_slots[wp]);
 }
 
-int sym_num_wrps(void)
+int sym_num_hw(bool wp)
 {
-	return num_wrps;
+	return num_hw[wp];
 }
 
 /* 每 CPU 引用计数，调用者须关抢占 */

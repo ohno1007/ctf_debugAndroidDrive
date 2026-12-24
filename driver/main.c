@@ -70,7 +70,6 @@ static int ctfdbg_open(struct inode *inode, struct file *file)
 	}
 	kref_init(&s->ref);
 	mutex_init(&s->lock);
-	INIT_LIST_HEAD(&s->bps);
 	init_waitqueue_head(&s->readq);
 	init_waitqueue_head(&s->stopq);
 	spin_lock_init(&s->ring_lock);
@@ -128,12 +127,10 @@ static __poll_t ctfdbg_poll(struct file *file, poll_table *wait)
 
 static void get_info(struct ctfdbg_info *info)
 {
-	u64 dfr0 = read_sysreg(id_aa64dfr0_el1);
-
 	info->abi_version = CTFDBG_ABI_VERSION;
 	info->page_size = PAGE_SIZE;
-	info->num_brps = ((dfr0 >> 12) & 0xf) + 1;
-	info->num_wrps = ((dfr0 >> 20) & 0xf) + 1;
+	info->num_brps = sym_num_hw(false);
+	info->num_wrps = sym_num_hw(true);
 }
 
 static long ctfdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -185,7 +182,7 @@ static long ctfdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		ret = bp_del(s, u.id);
 		break;
 	case CTFDBG_BP_SYNC:
-		ret = bp_sync(s);
+		shadow_sync();
 		break;
 	case CTFDBG_CONT:
 		ret = bp_cont(s, u.tid);
@@ -233,4 +230,4 @@ static void __exit ctfdbg_exit(void)
 module_init(ctfdbg_init);
 module_exit(ctfdbg_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("CTF reverse engineering helper: hw breakpoints, read-only memory, maps");
+MODULE_DESCRIPTION("CTF reverse engineering helper: breakpoints, read-only memory, maps");

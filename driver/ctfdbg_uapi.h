@@ -82,12 +82,12 @@ struct ctfdbg_read {
 };
 
 /* ---- 断点 ----
- * 执行断点有两种：
- *   SHADOW  影子页断点：取指走带 BRK 的副本，数据读取走原页。不用 perf，
- *           不占硬件槽，数量不限，自动覆盖所有线程
- *   默认    perf 硬件断点，按线程安装，可能被目标探测到
- * 观察点直接使用 CPU 的观察点寄存器，不经过 perf，自动覆盖所有线程，在访问发生
- * 之前上报。每个进程最多 num_wrps 个。槽不够时 BP_ADD 返回 ENOSPC。
+ * 执行断点有两种，都不经过 perf，自动覆盖进程的所有线程：
+ *   SHADOW  影子页断点：取指走带 BRK 的副本，数据读取走原页。不占硬件寄存器，
+ *           数量不限，不能下在 svc 等指令上(EOPNOTSUPP)
+ *   默认    CPU 的执行断点寄存器，每个进程最多 num_brps 个
+ * 观察点使用 CPU 的观察点寄存器，在访问发生之前上报，每个进程最多 num_wrps 个。
+ * 寄存器不够时 BP_ADD 返回 ENOSPC。
  */
 #define CTFDBG_BP_R		0x1
 #define CTFDBG_BP_W		0x2
@@ -104,7 +104,7 @@ struct ctfdbg_bp {
 	__u32 len;		/* 执行断点固定为 4；观察点 1..8，不可跨 8 字节 */
 	__u32 flags;		/* CTFDBG_BPF_* */
 	__u32 id;		/* out */
-	__u32 threads;		/* out: 已安装的线程数，仅 perf 断点有效 */
+	__u32 reserved;
 };
 
 /* read() 每次返回整数个该结构；fd 支持 poll */
@@ -135,7 +135,7 @@ struct ctfdbg_event {
 #define CTFDBG_READ_PHYS	_IOWR(CTFDBG_IOC, 5, struct ctfdbg_read)
 #define CTFDBG_BP_ADD		_IOWR(CTFDBG_IOC, 6, struct ctfdbg_bp)
 #define CTFDBG_BP_DEL		_IOW(CTFDBG_IOC, 7, __u32)	/* id，0 = 全部 */
-#define CTFDBG_BP_SYNC		_IO(CTFDBG_IOC, 8)		/* 给新线程补装断点，重装失效的影子页 */
+#define CTFDBG_BP_SYNC		_IO(CTFDBG_IOC, 8)		/* 重装失效的影子页 */
 #define CTFDBG_CONT		_IOW(CTFDBG_IOC, 9, __s32)	/* tid，0 = 全部 */
 
 #endif

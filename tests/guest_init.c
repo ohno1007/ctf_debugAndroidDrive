@@ -547,18 +547,15 @@ static void test_threads(void)
 
 	while (sh->result != 1) usleep(1000);
 	add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, &b);
-	CHECK(b.threads == (xflags ? 0 : 5), "[%s] 安装到全部线程 (%u)", kind, b.threads);
 	sh->result = 2;
 	while (sh->result != 3) usleep(1000);
-	CHECK(!ioctl(fd, CTFDBG_BP_SYNC), "BP_SYNC 覆盖新线程");
 	sh->go = 1;
 	uint64_t lost = 0;
 	for (int i = 0; i < 30000 && !(sh->done && !next_event(&e, 0)); i++)
 		if (next_event(&e, 1)) { n++; lost = e.lost; }
 	(void)n;
 	CHECK(sh->done && sh->counter == 8000, "[%s] 8 线程并发命中后全部完成", kind);
-	/* 事件总数 = 成功序号 + 丢弃数 */
-	printf("  seq=%llu lost>=%llu\n", (unsigned long long)e.seq, (unsigned long long)lost);
+	(void)lost;
 	CHECK(!ioctl(fd, CTFDBG_BP_SYNC), "清理已退出线程");
 	del_all();
 	reap(p);
@@ -1282,6 +1279,174 @@ static void test_watch(void)
 	reap(p);
 }
 
+/* ---- 硬件执行断点专属 ---- */
+extern long raw_fork(void);
+asm(".text\n.balign 4\n.global raw_fork\nraw_fork:\n	mov x0, #17\n	mov x1, #0\n	mov x2, #0\n"
+"	mov x3, #0\n	mov x4, #0\n	mov x8, #220\n	svc #0\n	ret\n");
+
+static void *thr_svc(void *a)
+{
+	uint64_t me = getpid();
+
+	for (int i = 0; i < 1000; i++)
+		if (do_svc() != me) __sync_fetch_and_or(&sh->result, 1);
+	return a;
+}
+static void child_svc_threads(void)
+{
+	pthread_t t[8];
+
+	wait_go();
+	for (int i = 0; i < 8; i++) pthread_create(&t[i], 0, thr_svc, 0);
+	for (int i = 0; i < 8; i++) pthread_join(t[i], 0);
+	sh->done = 1;
+	wait_go();
+	do_svc();
+	for (;;) pause();
+}
+static void on_ssig(int s, siginfo_t *si, void *uc)
+{
+	(void)s; (void)si; (void)uc;
+	sh->counter++;
+	do_svc();
+}
+static void child_svc_signal(void)
+{
+	struct sigaction sa = { .sa_sigaction = on_ssig, .sa_flags = SA_SIGINFO };
+	pid_t me = getpid();
+
+	sigaction(SIGUSR1, &sa, 0);
+	wait_go();
+	if (!fork()) {
+		while (!sh->done && getppid() == me) { kill(me, SIGUSR1); usleep(100); }
+		_exit(0);
+	}
+	for (int i = 0; i < 5; i++) thr_svc(0);
+	signal(SIGUSR1, SIG_IGN);
+	sh->done = 1;
+	wait_go();
+	do_svc();
+	for (;;) pause();
+}
+static void child_fork20(void)
+{
+	wait_go();
+	for (int i = 0; i < 20; i++) {
+		int st = -1;
+		long c = raw_fork();
+		if (!c) syscall(SYS_exit_group, 7);
+		if (waitpid(c, &st, 0) != c || WEXITSTATUS(st) != 7) sh->result = 1;
+	}
+	sh->done = 1;
+	for (;;) pause();
+}
+static int perf_x(pid_t p, void *addr, int disabled)
+{
+	struct perf_event_attr a = {
+		.type = PERF_TYPE_BREAKPOINT, .size = sizeof(a),
+		.bp_type = HW_BREAKPOINT_X, .bp_addr = (uintptr_t)addr, .bp_len = 4,
+		.disabled = disabled, .exclude_kernel = 1, .exclude_hv = 1, .sample_period = 1 << 30,
+	};
+	return syscall(SYS_perf_event_open, &a, p, -1, -1, 0);
+}
+
+static void test_hwx(void)
+{
+	struct ctfdbg_event e;
+	struct ctfdbg_info inf;
+	int i, n, m, r, ok, pf[32];
+	long total;
+	pid_t p;
+
+	code = mkcode(1000, 5);
+	test_hot(0, "[硬件] 字面量指令");
+	test_hot(1, "[硬件] XOL 指令");
+	munmap(code, 8192);
+
+	void (*fn[2])(void) = { child_svc_threads, child_svc_signal };
+	for (int k = 0; k < 2; k++) {
+		p = spawn(fn[k]);
+		r = add_bp(p, CTFDBG_BP_X, (uintptr_t)do_svc + 4, 4, 0, NULL);
+		sh->go = 1;
+		total = count_hits(20000);
+		long want = k ? 5000 + sh->counter : 8000;
+		CHECK(!r && total == want && !sh->result, "[硬件] 断在 svc 上，%s：命中 %ld/%ld",
+		      k ? "信号打断" : "8 线程", total, want);
+		del_all();
+		reap(p);
+	}
+
+	/* svc 和其后一条同时下断 */
+	p = spawn(child_svc_threads);
+	r = add_bp(p, CTFDBG_BP_X, (uintptr_t)do_svc + 4, 4, 0, NULL);
+	r |= add_bp(p, CTFDBG_BP_X, (uintptr_t)do_svc + 8, 4, 0, NULL);
+	sh->go = 1;
+	total = count_hits(20000);
+	CHECK(!r && total == 16000 && !sh->result, "[硬件] svc 与下一条同时下断：命中 %ld/16000", total);
+	del_all();
+	reap(p);
+
+	p = spawn(child_fork20);
+	r = add_bp(p, CTFDBG_BP_X, (uintptr_t)raw_fork + 24, 4, 0, NULL);
+	sh->go = 1;
+	ok = wait_done(10000);
+	n = drain();
+	CHECK(!r && ok && n == 20 && !sh->result, "[硬件] 断在 fork 的 svc 上，子进程正常 (%d)", n);
+	del_all();
+	reap(p);
+
+	/* 目标自己的 BRK；x 与 hx 同处一地 */
+	code = mkcode(1000, 7);
+	code[1] = 0xd4200000;
+	__builtin___clear_cache((char *)code, (char *)code + 16);
+	mprotect(code, 8192, 5);
+	for (int k = 0; k < 2; k++) {
+		p = spawn(child_brk);
+		r = add_bp(p, CTFDBG_BP_X, (uintptr_t)(code + 1), 4, 0, NULL);
+		if (k) r |= add_bp(p, CTFDBG_BP_X, (uintptr_t)(code + 1), 4, CTFDBG_BPF_SHADOW, NULL);
+		sh->go = 1;
+		ok = wait_done(3000);
+		n = drain();
+		CHECK(!r && ok && sh->tid2 == 10 && n == 10 + k * 10, "[硬件] 目标自带 BRK 仍收到 SIGTRAP (x+hx=%d n=%d trap=%d)", k, n, sh->tid2);
+		del_all();
+		reap(p);
+	}
+	munmap(code, 8192);
+	p = spawn(child_calls);
+	r = add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL);
+	r |= add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, CTFDBG_BPF_SHADOW, NULL);
+	sh->go = 1;
+	ok = wait_done(3000);
+	n = drain();
+	CHECK(!r && ok && n == 200, "x 与 hx 在同一地址各命中一次 (%d/200)", n);
+	del_all();
+	reap(p);
+
+	/* 不占 perf 槽位 */
+	ioctl(fd, CTFDBG_GET_INFO, &inf);
+	p = spawn(child_sleep);
+	for (n = 0; n < 32 && !add_bp(p, CTFDBG_BP_X, 0x1000 + n * 4, 4, 0, NULL); n++) ;
+	for (m = 0; m < 32 && (pf[m] = perf_x(p, target_fn, 1)) >= 0; m++) ;
+	CHECK(n == (int)inf.num_brps && m == n, "[硬件] 装满 %d 个后，perf 槽位仍全部空闲 (%d)", n, m);
+	for (i = 0; i < m; i++) close(pf[i]);
+	del_all();
+	reap(p);
+
+	p = spawn(child_calls);
+	int f = perf_x(p, target_fn, 0);
+	r = add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL);
+	sh->go = 1;
+	ok = wait_done(5000);
+	n = drain();
+	uint64_t cnt = 0;
+	ok &= read(f, &cnt, 8) == 8;
+	close(f);
+	(void)e;
+	CHECK(!r && ok && n == 100 && cnt == 100, "[硬件] 与 perf 执行断点共存 (%d,%d)", n, (int)cnt);
+	del_all();
+	reap(p);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "exec-child")) {
@@ -1316,6 +1481,7 @@ int main(int argc, char **argv)
 		test_stop();
 		test_threads();
 		test_misc();
+		test_hwx();
 		xflags = CTFDBG_BPF_SHADOW;
 		kind = "影子页";
 		test_branches();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * 影子页执行断点，以及观察点的命中处理(寄存器部分见 watch.c)。
+ * 影子页执行断点，以及硬件断点/观察点的命中处理(寄存器部分见 hwbp.c)。
  *
  * 给断点所在代码页做一份副本，在副本里写 BRK。页表在两种视图间切换：
  *
@@ -74,7 +74,7 @@ struct shadow_mm {
 	bool released;
 	bool rearm;			/* 有页被 notifier 卸下，待重装 */
 
-	struct list_head watches;	/* 观察点，shadow_bp.node */
+	struct list_head hwbps;		/* 硬件断点和观察点，shadow_bp.node */
 	struct shadow_page *xol;	/* vDSO 代码页，也在 pages 里 */
 	unsigned int slot_off;		/* 首个槽位的页内偏移 */
 	int nslots;
@@ -93,12 +93,12 @@ struct shadow_page {
 };
 
 struct shadow_bp {
-	struct list_head node;		/* shadow_page.bps 或 shadow_mm.watches */
+	struct list_head node;		/* shadow_page.bps 或 shadow_mm.hwbps */
 	struct kref ref;
 	struct session *s;
 	struct shadow_mm *sm;
-	struct shadow_page *sp;		/* 观察点为 NULL */
-	struct watch_hw hw;		/* 仅观察点 */
+	struct shadow_page *sp;		/* 硬件断点和观察点为 NULL */
+	struct hwbp hw;		/* 仅硬件断点和观察点 */
 	struct ctfdbg_bp info;
 	u64 serial;			/* 全局唯一，供遍历时续接 */
 	int slot;			/* 预留的槽位，-1 为无 */
@@ -110,6 +110,7 @@ enum xol_state {
 	XOL_IN_SLOT,		/* 正在槽位里 */
 	XOL_REWOUND,		/* 被信号打断并退回原处，再次命中时不重复上报 */
 	XOL_PASS_BRK,		/* 目标自己的 BRK，下次命中放行给内核 */
+	XOL_IN_PLACE,		/* 正在原地执行，仅硬件执行断点会用到 */
 };
 
 struct xol {
@@ -122,7 +123,7 @@ struct xol {
 	struct insn_plan plan;
 	u64 saved;			/* scratch 的原值 */
 	bool watched;			/* 这条指令的观察点命中已上报 */
-	struct watch_supp supp;		/* 在槽位里且 watched 时停用观察点 */
+	struct hwbp_supp supp;		/* 在槽位里且 watched，或正原地执行 */
 };
 
 /* 从 kprobe 推迟到目标线程可睡眠上下文的工作 */
@@ -133,6 +134,7 @@ struct deferred {
 	bool in_signal;			/* 排队后又进入了 get_signal() */
 	unsigned long pc;
 	bool hit;			/* 命中断点；与 nr_watch 都为 0 时只需越过该指令 */
+	bool hw;			/* 由硬件执行断点触发 */
 	int nr_watch;			/* 同一次访问命中的观察点 */
 	struct {
 		u64 serial;
@@ -348,7 +350,7 @@ static int slot_get(struct shadow_mm *sm, u32 insn, bool pin)
 
 static void xol_free(struct xol *x)
 {
-	watch_suppress(&x->supp, x->task, false, 0);
+	hwbp_suppress(&x->supp, x->task, false, 0);
 	if (x->state == XOL_IN_SLOT && x->sm)
 		x->sm->slots[x->slot].users--;
 	list_del(&x->node);
@@ -387,7 +389,7 @@ static void xol_finish(struct xol *x, struct pt_regs *regs)
 /* 槽位里的指令还没执行(或触发了观察点)，退回原处 */
 static void xol_rewind(struct xol *x, struct pt_regs *regs)
 {
-	watch_suppress(&x->supp, x->task, false, 0);
+	hwbp_suppress(&x->supp, x->task, false, 0);
 	if (x->plan.scratch >= 0)
 		regs->regs[x->plan.scratch] = x->saved;
 	regs->pc = x->pc;
@@ -527,6 +529,37 @@ static void shadow_bp_free(struct kref *ref)
 
 static int arm(struct shadow_page *sp, bool faultin);
 
+/* 结束当前线程的原地执行。持有 sh_lock */
+static void place_end(void)
+{
+	struct xol *x, *n;
+
+	list_for_each_entry_safe(x, n, &sh_xols, node)
+		if (x->task == current && x->state == XOL_IN_PLACE)
+			xol_free(x);
+}
+
+void shadow_place_done(void)
+{
+	spin_lock(&sh_lock);
+	place_end();
+	spin_unlock(&sh_lock);
+}
+
+/* 不能挪走的指令：越过它期间把硬件断点移到下一条。内存不足时会再次命中 */
+static void place_begin(struct pt_regs *regs, u32 insn)
+{
+	struct xol *x = xol_new(XOL_IN_PLACE, regs, GFP_KERNEL);
+
+	if (!x)
+		return;
+	spin_lock(&sh_lock);
+	place_end();
+	list_add(&x->node, &sh_xols);
+	hwbp_place(&x->supp, regs, (insn & 0xffe0001f) == 0xd4000001);
+	spin_unlock(&sh_lock);
+}
+
 /* 让线程去槽位里执行 pc 处的指令。失败时直接返回用户态会再次陷入并重试 */
 static bool xol_enter(struct pt_regs *regs, struct insn_plan *plan, bool watched,
 		      unsigned long watch_addr)
@@ -558,7 +591,7 @@ static bool xol_enter(struct pt_regs *regs, struct insn_plan *plan, bool watched
 			regs->pc = slot_va(sm, x->slot);
 			regs->pstate &= ~PSR_BTYPE_MASK;
 			if (watched)
-				watch_suppress(&x->supp, current, true,
+				hwbp_suppress(&x->supp, current, true,
 					       watch_addr);
 			x = NULL;
 		}
@@ -596,8 +629,20 @@ static bool orig_insn(unsigned long pc, u32 *insn)
 	return armed;
 }
 
+/* 取 pc 处编号大于 last 的断点中最小的 */
+static struct shadow_bp *pick_hit(struct shadow_bp *b, struct shadow_bp *best,
+				  unsigned long pc, u64 last)
+{
+	if (b->info.type != CTFDBG_BP_X || b->info.addr != pc ||
+	    b->serial <= last || (best && best->serial <= b->serial))
+		return best;
+	return b;
+}
+
+/* 同一地址上的影子页断点和硬件断点一起上报 */
 static void report_hits(unsigned long pc, struct pt_regs *regs)
 {
+	struct shadow_mm *sm;
 	struct shadow_bp *b, *next;
 	struct shadow_page *sp;
 	u64 last = 0;
@@ -605,12 +650,14 @@ static void report_hits(unsigned long pc, struct pt_regs *regs)
 	for (;;) {
 		next = NULL;
 		spin_lock(&sh_lock);
-		sp = find_page_in(find_mm(current->mm), pc);
+		sm = find_mm(current->mm);
+		sp = find_page_in(sm, pc);
 		if (sp)
 			list_for_each_entry(b, &sp->bps, node)
-				if (b->info.addr == pc && b->serial > last &&
-				    (!next || b->serial < next->serial))
-					next = b;
+				next = pick_hit(b, next, pc, last);
+		if (sm)
+			list_for_each_entry(b, &sm->hwbps, node)
+				next = pick_hit(b, next, pc, last);
 		if (next)
 			kref_get(&next->ref);
 		spin_unlock(&sh_lock);
@@ -633,7 +680,7 @@ static void report_watches(struct deferred *d, struct pt_regs *regs)
 		spin_lock(&sh_lock);
 		sm = find_mm(current->mm);
 		if (sm)
-			list_for_each_entry(b, &sm->watches, node)
+			list_for_each_entry(b, &sm->hwbps, node)
 				if (b->serial == d->watch[i].serial)
 					found = b;
 		if (found)
@@ -650,16 +697,19 @@ static void report_watches(struct deferred *d, struct pt_regs *regs)
 static bool has_watches(void)
 {
 	struct shadow_mm *sm;
-	bool ret;
+	struct shadow_bp *b;
+	bool ret = false;
 
 	spin_lock(&sh_lock);
 	sm = find_mm(current->mm);
-	ret = sm && !list_empty(&sm->watches);
+	if (sm)
+		list_for_each_entry(b, &sm->hwbps, node)
+			ret |= b->info.type != CTFDBG_BP_X;
 	spin_unlock(&sh_lock);
 	return ret;
 }
 
-/* 触发观察点的指令可能在任意代码页上 */
+/* 触发硬件断点或观察点的指令可能在任意代码页上 */
 static bool fetch_insn(unsigned long pc, u32 *insn)
 {
 	__le32 v;
@@ -680,8 +730,22 @@ static void step_over(struct pt_regs *regs, u32 insn, struct deferred *d,
 	struct insn_plan plan;
 	bool is_mem = (insn & 0x0a000000) == 0x08000000;
 
+	/*
+	 * 正处于 get_signal() 内部，pc 还要给信号帧或调试器看。留在原处，信号
+	 * 处理完会再次命中，不再上报。
+	 */
+	if (d->in_signal && d->hw) {
+		add_hint(regs, XOL_REWOUND, watched);
+		return;
+	}
+
 	switch (insn_plan(insn, &plan)) {
 	case INSN_BRK:
+		if (d->hw)
+			place_begin(regs, insn);
+		/* 硬件断点触发时，同一处未必有影子页断点 */
+		if (d->hw && !orig_insn(regs->pc, &insn))
+			return;
 		/* 回去再撞一次，那次交给内核，目标收到它应得的 SIGTRAP */
 		add_hint(regs, XOL_PASS_BRK, false);
 		return;
@@ -703,6 +767,8 @@ static void step_over(struct pt_regs *regs, u32 insn, struct deferred *d,
 			add_hint(regs, XOL_REWOUND, watched);
 		return;
 	case INSN_REJECT:	/* arm() 不会在这种指令上放 BRK，它们也不访存 */
+		if (d->hw)
+			place_begin(regs, insn);
 		return;
 	}
 }
@@ -731,7 +797,7 @@ static void deferred_fn(struct callback_head *work)
 		}
 		/* 停住期间 pc 可能被 ptrace 改过；影子页卸下了就直接继续 */
 		if (regs->pc == d->pc && !fatal_signal_pending(current) &&
-		    (d->nr_watch ? fetch_insn(d->pc, &insn) :
+		    (d->nr_watch || d->hw ? fetch_insn(d->pc, &insn) :
 				   orig_insn(d->pc, &insn)))
 			step_over(regs, insn, d, watched);
 	}
@@ -801,8 +867,26 @@ static struct deferred *defer(unsigned long pc, bool hit)
 	return d;
 }
 
-/* watch.c 在调试异常上下文中调用。同一次访问命中多个观察点时会连续调用 */
-void shadow_watch_hit(struct watch_hw *hw, unsigned long addr,
+/* 以下由 hwbp.c 在调试异常上下文中调用 */
+
+/* 同一地址有多个断点时会连续调用，只需处理一次 */
+void shadow_exec_hit(struct pt_regs *regs)
+{
+	struct deferred *d;
+
+	spin_lock(&sh_lock);
+	list_for_each_entry(d, &sh_deferred, node)
+		if (d->task == current && d->pc == regs->pc && d->hw)
+			goto out;
+	d = defer(regs->pc, true);
+	if (d)
+		d->hw = true;
+out:
+	spin_unlock(&sh_lock);
+}
+
+/* 同一次访问命中多个观察点时会连续调用 */
+void shadow_watch_hit(struct hwbp *hw, unsigned long addr,
 		      struct pt_regs *regs)
 {
 	struct shadow_bp *b = container_of(hw, struct shadow_bp, hw);
@@ -931,7 +1015,7 @@ static int on_get_signal(struct kprobe *kp, struct pt_regs *kregs)
 {
 	struct pt_regs *regs = task_pt_regs(current);
 	struct deferred *d;
-	struct xol *x;
+	struct xol *x, *n;
 
 	if (!current->mm)
 		return 0;
@@ -944,6 +1028,17 @@ static int on_get_signal(struct kprobe *kp, struct pt_regs *kregs)
 		xol_finish(x, regs);
 	} else if (x) {
 		xol_rewind(x, regs);
+	}
+	list_for_each_entry_safe(x, n, &sh_xols, node) {
+		if (x->task != current || x->state != XOL_IN_PLACE)
+			continue;
+		if (x->supp.svc && hwbp_place_pending(&x->supp, regs)) {
+			/* svc 还没执行，信号处理完会再次命中 */
+			hwbp_suppress(&x->supp, current, false, 0);
+			x->state = XOL_REWOUND;
+		} else {
+			xol_free(x);
+		}
 	}
 	spin_unlock(&sh_lock);
 	return 0;
@@ -1276,7 +1371,7 @@ static struct shadow_mm *get_shadow_mm(struct mm_struct *mm)
 	if (!sm)
 		return ERR_PTR(-ENOMEM);
 	INIT_LIST_HEAD(&sm->pages);
-	INIT_LIST_HEAD(&sm->watches);
+	INIT_LIST_HEAD(&sm->hwbps);
 	sm->mm = mm;
 	sm->mn.ops = &sh_mn_ops;
 	if (!mmget_not_zero(mm)) {
@@ -1307,7 +1402,7 @@ static void put_if_unused(struct shadow_mm *sm, struct shadow_page *sp)
 	if (sp && sp != sm->xol && list_empty(&sp->bps))
 		free_page_obj(sp);
 	if (list_is_singular(&sm->pages) && list_empty(&sm->xol->bps) &&
-	    list_empty(&sm->watches))
+	    list_empty(&sm->hwbps))
 		put_shadow_mm(sm);
 }
 
@@ -1317,7 +1412,7 @@ static void remove_bp(struct shadow_bp *b)
 	struct shadow_mm *sm = b->sm;
 
 	if (!sp)
-		watch_hw_del(&b->hw);
+		hwbp_del(&b->hw);
 	spin_lock(&sh_lock);
 	list_del(&b->node);
 	if (b->slot >= 0)
@@ -1371,7 +1466,7 @@ out:
 int shadow_add(struct session *s, struct ctfdbg_bp *a, struct mm_struct *mm)
 {
 	struct shadow_page *sp = NULL;
-	bool watch = a->type != CTFDBG_BP_X;
+	bool hw = !(a->flags & CTFDBG_BPF_SHADOW);
 	struct shadow_mm *sm;
 	struct shadow_bp *b;
 	int ret, tries = 20;
@@ -1395,12 +1490,12 @@ int shadow_add(struct session *s, struct ctfdbg_bp *a, struct mm_struct *mm)
 		ret = PTR_ERR(sm);
 		goto err;
 	}
-	if (!watch) {
+	if (!hw) {
 		sp = find_page_in(sm, a->addr);
 		if (!sp)
 			sp = new_page(sm, a->addr);
 	}
-	if (!watch && !sp) {
+	if (!hw && !sp) {
 		put_if_unused(sm, NULL);
 		ret = -ENOMEM;
 		goto err;
@@ -1412,12 +1507,12 @@ int shadow_add(struct session *s, struct ctfdbg_bp *a, struct mm_struct *mm)
 	b->sp = sp;
 	spin_lock(&sh_lock);
 	b->serial = ++sh_serial;
-	list_add_tail(&b->node, watch ? &sm->watches : &sp->bps);
+	list_add_tail(&b->node, hw ? &sm->hwbps : &sp->bps);
 	spin_unlock(&sh_lock);
 	sh_nr_bps++;
 
-	if (watch)
-		ret = watch_hw_add(&b->hw, mm, a);
+	if (hw)
+		ret = hwbp_add(&b->hw, mm, a);
 	else do {
 		ret = arm(sp, true);
 		if (!ret)
@@ -1447,7 +1542,7 @@ static struct shadow_bp *find_bp(struct session *s, u32 id)
 	struct shadow_bp *b;
 
 	list_for_each_entry(sm, &sh_mms, node) {
-		list_for_each_entry(b, &sm->watches, node)
+		list_for_each_entry(b, &sm->hwbps, node)
 			if (bp_match(b, s, id))
 				return b;
 		list_for_each_entry(sp, &sm->pages, node)
@@ -1477,7 +1572,7 @@ void shadow_release(void)
 {
 	mutex_lock(&sh_mutex);
 	if (sh_hooked && !sh_nr_bps) {
-		watch_hw_release();
+		hwbp_release();
 		hooks_remove();
 		sh_hooked = false;
 	}
