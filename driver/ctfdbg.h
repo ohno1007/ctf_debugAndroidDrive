@@ -121,6 +121,13 @@ struct insn_plan {
 
 enum insn_kind insn_plan(u32 insn, struct insn_plan *p);
 
+/* timing.c */
+u64 timing_enter(void);
+void timing_leave(u64 t0);
+int timing_set(struct session *s, struct ctfdbg_timing *a);
+void timing_release(struct session *s);
+void timing_sync(void);
+
 /* hwbp.c */
 struct hwbp {
 	struct list_head node;		/* wp_list */

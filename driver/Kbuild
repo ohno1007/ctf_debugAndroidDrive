@@ -1,2 +1,2 @@
 obj-m := ctfdbg.o
-ctfdbg-y := main.o sym.o mem.o bp.o insn.o shadow.o hwbp.o
+ctfdbg-y := main.o sym.o mem.o bp.o insn.o shadow.o hwbp.o timing.o

@@ -1484,6 +1484,84 @@ static void test_forkxol(void)
 	munmap(fcode, 4096);
 }
 
+/* ---- 计时补偿 ---- */
+static inline uint64_t cntvct(void) { uint64_t v; asm volatile("isb\n mrs %0, cntvct_el0" : "=r"(v)); return v; }
+static void child_time(void)
+{
+	uint64_t last = 0, sum = 0;
+
+	wait_go();
+	for (int i = 0; i < 3; i++) {
+		uint64_t a = cntvct();
+
+		target_fn(i);
+		sum += cntvct() - a;
+	}
+	for (int i = 0; i < 2000; i++) {	/* 自己看到的时间不能倒退 */
+		uint64_t v = cntvct();
+
+		if (v < last) sh->result |= 1;
+		last = v;
+		if (i % 100 == 0) target_fn(1000 + i);
+	}
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);	/* vDSO 里也读计数器 */
+	if (!ts.tv_sec && !ts.tv_nsec) sh->result |= 2;
+	sh->counter = sum;
+	sh->done = 1;
+	for (;;) pause();
+}
+/* 每次命中都让目标停 100ms；返回目标自己量到的三次调用总耗时(tick) */
+static uint64_t time_round(int mode, int flags, uint64_t trap_ticks)
+{
+	struct ctfdbg_event e;
+	pid_t p = spawn(child_time);
+	struct ctfdbg_timing tm = { .pid = p, .enable = 1, .trap_ticks = trap_ticks };
+	int r = 0;
+
+	if (mode) r = ioctl(fd, CTFDBG_SET_TIMING, &tm);
+	if (mode == 2) { tm.enable = 0; r |= ioctl(fd, CTFDBG_SET_TIMING, &tm); }
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, flags | CTFDBG_BPF_STOP, NULL);
+	sh->go = 1;
+	for (int i = 0; i < 3000 && !sh->done; i++) {
+		if (!next_event(&e, 10)) continue;
+		if (e.regs[0] < 1000) usleep(100000);
+		int32_t tid = e.tid;
+		ioctl(fd, CTFDBG_CONT, &tid);
+	}
+	uint64_t sum = sh->done && !sh->result && !r ? sh->counter : ~0ull;
+	del_all();
+	reap(p);
+	return sum;
+}
+static void test_timing(void)
+{
+	uint64_t hz, me0 = cntvct();
+	asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+
+	for (int k = 0; k < 2; k++) {
+		int fl = k ? CTFDBG_BPF_SHADOW : 0;
+		uint64_t off = time_round(0, fl, 0), on = time_round(1, fl, 0), again = time_round(2, fl, 0);
+
+		CHECK(off != ~0ull && off > hz * 3 / 10 && on < hz / 20 && again != ~0ull && again > hz * 3 / 10,
+		      "[%s] 计时补偿：停住 300ms，目标量到 %llu ms，开启后 %llu ms，关闭后 %llu ms", k ? "影子页" : "硬件",
+		      (unsigned long long)(off * 1000 / hz), (unsigned long long)(on * 1000 / hz), (unsigned long long)(again * 1000 / hz));
+	}
+	/* trap_ticks 给得离谱也不能让时间倒退 */
+	uint64_t big = time_round(1, CTFDBG_BPF_SHADOW, hz);
+	pid_t p = spawn(child_sleep);
+	struct ctfdbg_timing tm = { .pid = p, .enable = 1 }, bad = { .pid = 999999, .enable = 1 };
+	int fd2 = open(CTFDBG_DEV, O_RDWR);
+	int r1 = ioctl(fd, CTFDBG_SET_TIMING, &tm), r2 = ioctl(fd2, CTFDBG_SET_TIMING, &tm), e2 = errno;
+	int r3 = ioctl(fd, CTFDBG_SET_TIMING, &bad), e3 = errno;
+	close(fd2);
+	tm.enable = 0;
+	int r4 = ioctl(fd, CTFDBG_SET_TIMING, &tm);
+	CHECK(big != ~0ull && !r1 && r2 == -1 && e2 == EBUSY && r3 == -1 && e3 == ESRCH && !r4 && cntvct() > me0,
+	      "计时补偿：时间不倒退，参数检查，其他进程不受影响");
+	reap(p);
+}
+
 /* ---- 大页映射的代码 ---- */
 static uint32_t *hcode;
 static void child_thp(void)
@@ -2005,6 +2083,7 @@ int main(int argc, char **argv)
 		test_ring();
 		test_thp();
 		test_forkxol();
+		test_timing();
 		test_watch();
 		xflags = 0;
 		test_cli();

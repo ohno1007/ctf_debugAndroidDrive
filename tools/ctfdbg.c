@@ -658,6 +658,7 @@ static int cmd_bp(int pid, int argc, char **argv)
 	struct ctfdbg_bp bp = { 0 };
 	struct ctfdbg_info info;
 	struct ctfdbg_ring *ring;
+	struct ctfdbg_timing tm = { .pid = pid };
 	int i, have = 0, ncap = 0;
 
 	sigaction(SIGINT, &sa, NULL);
@@ -676,6 +677,12 @@ static int cmd_bp(int pid, int argc, char **argv)
 			ncap = 0;
 		} else if (!strcmp(o, "-n") && v)
 			max = parse_num(argv[++i]);
+		else if (!strcmp(o, "-timefix"))
+			tm.enable = 1;
+		else if (!strcmp(o, "-trapcost") && v) {
+			tm.enable = 1;
+			tm.trap_ticks = parse_num(argv[++i]);
+		}
 		else if (!have)
 			goto bad;
 		else if (!strcmp(o, "-s"))
@@ -699,6 +706,8 @@ static int cmd_bp(int pid, int argc, char **argv)
 	}
 	if (!have)
 		goto bad;
+	if (tm.enable && ioctl(fd, CTFDBG_SET_TIMING, &tm))
+		die("SET_TIMING");
 	add_one(&bp);
 	printf("Ctrl-C 结束\n");
 	fflush(stdout);
@@ -759,7 +768,10 @@ static int usage(void)
 		"  ctfdbg readp PADDR LEN                   读物理地址\n"
 		"  ctfdbg dump  PID START END FILE          导出一段内存\n"
 		"  ctfdbg dumpso PID MODULE FILE            导出整个模块\n"
-		"  ctfdbg bp    PID 断点 [断点...] [-n N]   N 次命中后退出\n"
+		"  ctfdbg bp    PID 断点 [断点...] [-n N] [-timefix] [-trapcost TICKS]\n"
+		"               -n N        N 次命中后退出\n"
+		"               -timefix    计时补偿：目标读 cntvct_el0 时扣掉断点占用的时间\n"
+		"               -trapcost T 同上，并按每次陷入 T 个 tick 估算量不到的开销\n"
 		"断点:  x|hx|r|w|rw ADDR [选项...]\n"
 		"       x 影子页执行断点  hx 硬件执行断点  r/w/rw 观察点\n"
 		"  -s            命中时停住线程\n"

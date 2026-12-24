@@ -140,6 +140,7 @@ struct deferred {
 	unsigned long pc;
 	bool hit;			/* 命中断点；与 nr_watch 都为 0 时只需越过该指令 */
 	bool hw;			/* 由硬件执行断点触发 */
+	u64 t0;				/* 供计时补偿 */
 	int nr_watch;			/* 同一次访问命中的观察点 */
 	struct {
 		u64 serial;
@@ -546,9 +547,12 @@ static void place_end(void)
 
 void shadow_place_done(void)
 {
+	u64 t0 = timing_enter();
+
 	spin_lock(&sh_lock);
 	place_end();
 	spin_unlock(&sh_lock);
+	timing_leave(t0);
 }
 
 /* 不能挪走的指令：越过它期间把硬件断点移到下一条。内存不足时会再次命中 */
@@ -814,6 +818,7 @@ static void deferred_fn(struct callback_head *work)
 				   orig_insn(d->pc, &insn)))
 			step_over(regs, insn, d, watched);
 	}
+	timing_leave(d->t0);
 	kfree(d);
 	bp_work_end();
 }
@@ -869,6 +874,7 @@ static struct deferred *defer(unsigned long pc, bool hit)
 	d->pc = pc;
 	d->hit = hit;
 	d->task = current;
+	d->t0 = timing_enter();
 	list_add(&d->node, &sh_deferred);
 	bp_work_begin();
 	if (sym_task_work_add(current, &d->work)) {
@@ -932,7 +938,8 @@ static bool handle_fault(struct mm_struct *mm, unsigned long addr,
 {
 	struct pt_regs *uregs = task_pt_regs(current);
 	struct shadow_page *sp;
-	bool handled = false;
+	bool handled = false, deferred = false;
+	u64 t0 = timing_enter();
 
 	spin_lock(&sh_lock);
 	sp = find_page_in(find_mm(mm), untagged_addr(addr));
@@ -953,12 +960,14 @@ static bool handle_fault(struct mm_struct *mm, unsigned long addr,
 		 */
 		if ((flags & FAULT_FLAG_USER) && mm == current->mm &&
 		    (uregs->pc & PAGE_MASK) == sp->va)
-			defer(uregs->pc, false);
+			deferred = defer(uregs->pc, false);
 		else
 			set_view(sp, VIEW_DATA);
 	}
 out:
 	spin_unlock(&sh_lock);
+	if (handled && !deferred && mm == current->mm)
+		timing_leave(t0);
 	return handled;
 }
 
@@ -987,7 +996,8 @@ static bool handle_brk(struct pt_regs *regs)
 	unsigned long pc = regs->pc;
 	struct shadow_page *sp;
 	struct shadow_bp *b;
-	bool ours = false, unused = false;
+	bool ours = false, unused = false, finished = false;
+	u64 t0 = timing_enter();
 	struct xol *x;
 	u32 insn;
 
@@ -995,7 +1005,7 @@ static bool handle_brk(struct pt_regs *regs)
 	x = xol_at(pc);
 	if (x && (pc & 4)) {
 		xol_finish(x, regs);
-		ours = true;
+		ours = finished = true;
 		goto out;
 	}
 	if (take_hint(pc, XOL_PASS_BRK, regs, &unused))
@@ -1020,6 +1030,8 @@ static bool handle_brk(struct pt_regs *regs)
 	}
 out:
 	spin_unlock(&sh_lock);
+	if (finished)
+		timing_leave(t0);
 	return ours;
 }
 
@@ -1075,6 +1087,7 @@ static int on_sig_fault(struct kprobe *kp, struct pt_regs *regs)
 static bool handle_undef(struct pt_regs *regs)
 {
 	bool ours = false;
+	u64 t0 = timing_enter();
 	struct xol *x;
 
 	spin_lock(&sh_lock);
@@ -1093,6 +1106,8 @@ static bool handle_undef(struct pt_regs *regs)
 	}
 out:
 	spin_unlock(&sh_lock);
+	if (ours)
+		timing_leave(t0);
 	return ours;
 }
 

@@ -113,6 +113,7 @@ static int ctfdbg_release(struct inode *inode, struct file *file)
 
 	bp_del(s, 0);
 	shadow_release();
+	timing_release(s);
 	session_put(s);
 	return 0;
 }
@@ -179,6 +180,7 @@ static long ctfdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		struct ctfdbg_read read;
 		struct ctfdbg_bp bp;
 		struct ctfdbg_bp_stat stat;
+		struct ctfdbg_timing timing;
 		__u32 id;
 		__s32 tid;
 	} u;
@@ -218,6 +220,10 @@ static long ctfdbg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		break;
 	case CTFDBG_BP_SYNC:
 		shadow_sync();
+		timing_sync();
+		break;
+	case CTFDBG_SET_TIMING:
+		ret = timing_set(s, &u.timing);
 		break;
 	case CTFDBG_BP_STAT:
 		ret = shadow_stat(s, &u.stat);

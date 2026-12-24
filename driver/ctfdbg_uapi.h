@@ -201,6 +201,17 @@ struct ctfdbg_bp_stat {
 	__aligned_u64 unarmed;
 };
 
+/*
+ * 计时补偿：目标读 CNTVCT_EL0(含 vDSO 里的 clock_gettime)时，扣掉该线程花在断点
+ * 处理上的时间。按进程开关，会话关闭时自动关闭。
+ */
+struct ctfdbg_timing {
+	__s32 pid;
+	__u32 enable;
+	/* 一次陷入内核再返回的开销估计，单位是计数器的 tick；量不到的部分靠它补 */
+	__aligned_u64 trap_ticks;
+};
+
 #define CTFDBG_IOC		0xCD
 #define CTFDBG_GET_INFO		_IOR(CTFDBG_IOC, 0, struct ctfdbg_info)
 #define CTFDBG_GET_MAPS		_IOWR(CTFDBG_IOC, 1, struct ctfdbg_maps)
@@ -213,5 +224,6 @@ struct ctfdbg_bp_stat {
 #define CTFDBG_BP_SYNC		_IO(CTFDBG_IOC, 8)		/* 重装失效的影子页 */
 #define CTFDBG_CONT		_IOW(CTFDBG_IOC, 9, __s32)	/* tid，0 = 全部 */
 #define CTFDBG_BP_STAT		_IOWR(CTFDBG_IOC, 10, struct ctfdbg_bp_stat)
+#define CTFDBG_SET_TIMING	_IOW(CTFDBG_IOC, 11, struct ctfdbg_timing)
 
 #endif
