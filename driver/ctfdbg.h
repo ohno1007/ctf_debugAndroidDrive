@@ -6,6 +6,7 @@
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mm.h>
+#include <linux/mmu_notifier.h>
 #include <linux/mutex.h>
 #include <linux/perf_event.h>
 #include <linux/poll.h>
@@ -40,6 +41,8 @@ struct session {
 
 	wait_queue_head_t readq;	/* 等事件的读者 */
 	wait_queue_head_t stopq;	/* 停住的目标线程 */
+	spinlock_t stop_lock;
+	struct list_head stopped;	/* struct waiter，见 bp.c */
 
 	spinlock_t ring_lock;
 	struct ctfdbg_event *ring;
@@ -57,8 +60,16 @@ int sym_bp_modify(struct perf_event *pe, struct perf_event_attr *attr);
 void sym_bp_unregister(struct perf_event *pe);
 int sym_task_work_add(struct task_struct *task, struct callback_head *work);
 void sym_sync_tasks(void);
+bool sym_exists(const char *name);
+int sym_faultin(struct mm_struct *mm, unsigned long addr);
+long sym_copy_user_nofault(void *dst, const void __user *src, size_t n);
+void sym_step_enable(struct task_struct *task);
+void sym_step_disable(struct task_struct *task);
+int sym_mn_register(struct mmu_notifier *mn, struct mm_struct *mm);
+void sym_mn_unregister(struct mmu_notifier *mn, struct mm_struct *mm);
 
 /* mem.c */
+bool pfn_is_ram(unsigned long pfn);
 struct task_struct *task_get_by_pid(pid_t pid);
 int mem_maps(struct ctfdbg_maps *a);
 int mem_mm(struct ctfdbg_mm *a);
@@ -73,6 +84,21 @@ int bp_del(struct session *s, u32 id);
 int bp_sync(struct session *s);
 int bp_cont(struct session *s, pid_t tid);
 void bp_drain(void);
+void bp_work_begin(void);
+void bp_work_end(void);
+void bp_report(struct session *s, const struct ctfdbg_bp *bp, u64 hit_addr,
+	       const bool *dead, struct pt_regs *regs);
+
+/* insn.c */
+u64 next_pc(struct pt_regs *regs, u32 insn);
+bool insn_emulate(struct pt_regs *regs, u32 insn);
+
+/* shadow.c */
+int shadow_add(struct session *s, struct ctfdbg_bp *a, struct mm_struct *mm);
+int shadow_del(struct session *s, u32 id);
+void shadow_sync(struct session *s);
+void shadow_release(void);
+struct page *shadow_orig_page(struct mm_struct *mm, unsigned long va);
 
 /* main.c */
 void session_put(struct session *s);

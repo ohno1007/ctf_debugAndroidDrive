@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * 硬件断点/观察点。
+ * 断点公共部分，以及硬件断点/观察点。影子页断点见 shadow.c。
  *
  * arm64 的 perf 断点一旦使用自定义回调，内核就不再自动单步越过它，直接返回会
  * 在同一条指令上无限触发。处理流程：
@@ -56,10 +56,27 @@ struct tbp {
 	struct callback_head work;
 	atomic_t queued;
 	u64 hit_addr;
-	bool stopped, dead;		/* 配合 session.stopq */
+	bool dead;			/* 已移除，停住的线程应放行 */
 };
 
-static atomic_t inflight = ATOMIC_INIT(0);	/* 未执行完的 on_work */
+/* 停在断点上的线程，位于其自身栈上 */
+struct waiter {
+	struct list_head node;		/* session.stopped */
+	pid_t tid;
+	bool go;
+};
+
+static atomic_t inflight = ATOMIC_INIT(0);	/* 未执行完的 task_work */
+
+void bp_work_begin(void)
+{
+	atomic_inc(&inflight);
+}
+
+void bp_work_end(void)
+{
+	atomic_dec(&inflight);
+}
 
 static void tbp_free(struct kref *ref)
 {
@@ -69,82 +86,6 @@ static void tbp_free(struct kref *ref)
 	put_task_struct(t->task);
 	session_put(t->s);
 	kfree(t);
-}
-
-/* ---- 计算下一条指令地址 ---- */
-
-static bool cond_holds(u32 cond, u64 pstate)
-{
-	bool n = pstate & PSR_N_BIT, z = pstate & PSR_Z_BIT;
-	bool c = pstate & PSR_C_BIT, v = pstate & PSR_V_BIT;
-	bool r;
-
-	switch (cond >> 1) {
-	case 0: r = z; break;
-	case 1: r = c; break;
-	case 2: r = n; break;
-	case 3: r = v; break;
-	case 4: r = c && !z; break;
-	case 5: r = n == v; break;
-	case 6: r = n == v && !z; break;
-	default: return true;		/* AL / NV */
-	}
-	return cond & 1 ? !r : r;
-}
-
-static u64 reg(struct pt_regs *regs, u32 n)
-{
-	return n == 31 ? 0 : regs->regs[n];
-}
-
-static u64 next_pc(struct pt_regs *regs, u32 insn)
-{
-	u64 pc = regs->pc, val;
-	bool taken;
-
-	/* B / BL */
-	if ((insn & 0x7c000000) == 0x14000000)
-		return pc + ((s64)sign_extend32(insn, 25) << 2);
-
-	/* B.cond / BC.cond */
-	if ((insn & 0xff000000) == 0x54000000) {
-		taken = cond_holds(insn & 0xf, regs->pstate);
-		goto imm19;
-	}
-
-	/* CBZ / CBNZ */
-	if ((insn & 0x7e000000) == 0x34000000) {
-		val = reg(regs, insn & 0x1f);
-		if (!(insn >> 31))
-			val = (u32)val;
-		taken = (val == 0) != !!(insn & BIT(24));
-		goto imm19;
-	}
-
-	/* TBZ / TBNZ */
-	if ((insn & 0x7e000000) == 0x36000000) {
-		u32 bit = ((insn >> 31) << 5) | ((insn >> 19) & 0x1f);
-
-		val = (reg(regs, insn & 0x1f) >> bit) & 1;
-		taken = val == !!(insn & BIT(24));
-		return pc + (taken ? (s64)sign_extend32(insn >> 5, 13) << 2 : 4);
-	}
-
-	/* BR / BLR / RET 及其 PAC 变体 */
-	if ((insn & 0xfe000000) == 0xd6000000) {
-		u32 opc = (insn >> 21) & 0xf, rn = (insn >> 5) & 0x1f;
-
-		if (opc <= 2 || opc == 8 || opc == 9) {
-			if (opc == 2 && (insn & BIT(11)))
-				rn = 30;	/* RETAA / RETAB */
-			/* 去掉 PAC 和 TBI tag */
-			return reg(regs, rn) & (TASK_SIZE_64 - 1);
-		}
-	}
-	return pc + 4;
-
-imm19:
-	return pc + (taken ? (s64)sign_extend32(insn >> 5, 18) << 2 : 4);
 }
 
 /* ---- 命中处理 ---- */
@@ -159,45 +100,55 @@ static void on_hit(struct perf_event *pe, struct perf_sample_data *data,
 	t->hit_addr = pe->attr.bp_type == HW_BREAKPOINT_X ?
 			regs->pc : counter_arch_bp(pe)->trigger;
 	kref_get(&t->ref);
-	atomic_inc(&inflight);
+	bp_work_begin();
 	if (sym_task_work_add(current, &t->work)) {
 		/* 线程正在退出。引用不会归零：移除方要等本回调结束才放手 */
 		atomic_set(&t->queued, 0);
 		kref_put(&t->ref, tbp_free);
-		atomic_dec(&inflight);
+		bp_work_end();
 	}
 }
 
-static void report_and_wait(struct tbp *t, struct pt_regs *regs)
+/* 在命中线程的上下文中发布事件；带 STOP 标志时停到 CONT、断点移除或被杀 */
+void bp_report(struct session *s, const struct ctfdbg_bp *bp, u64 hit_addr,
+	       const bool *dead, struct pt_regs *regs)
 {
+	struct waiter w = { .tid = task_pid_nr(current) };
 	struct ctfdbg_event ev = {
 		.time_ns = ktime_get_ns(),
-		.hit_addr = t->hit_addr,
+		.hit_addr = hit_addr,
 		.sp = regs->sp,
 		.pc = regs->pc,
 		.pstate = regs->pstate,
-		.bp_id = t->id,
-		.type = t->type,
+		.bp_id = bp->id,
+		.type = bp->type,
 		.tgid = task_tgid_nr(current),
-		.tid = task_pid_nr(current),
-		.stopped = !!(t->flags & CTFDBG_BPF_STOP),
+		.tid = w.tid,
+		.stopped = !!(bp->flags & CTFDBG_BPF_STOP),
 	};
 
 	memcpy(ev.regs, regs->regs, sizeof(ev.regs));
 	memcpy(ev.comm, current->comm, sizeof(ev.comm));
 	ev.comm[sizeof(ev.comm) - 1] = 0;
 
-	/* 必须先置位再发布事件，否则可能错过紧跟着的 CONT */
-	WRITE_ONCE(t->stopped, ev.stopped);
-	if (!session_push(t->s, &ev)) {
-		/* 没人能看到这个事件，就不要停住 */
-		WRITE_ONCE(t->stopped, false);
+	if (!ev.stopped) {
+		session_push(s, &ev);
 		return;
 	}
-	if (ev.stopped)
-		wait_event_killable(t->s->stopq, !READ_ONCE(t->stopped) ||
-						 READ_ONCE(t->dead));
-	WRITE_ONCE(t->stopped, false);
+
+	/* 必须先登记再发布事件，否则可能错过紧跟着的 CONT */
+	spin_lock(&s->stop_lock);
+	list_add_tail(&w.node, &s->stopped);
+	spin_unlock(&s->stop_lock);
+
+	/* 发布失败说明没人能看到这个事件，就不要停住 */
+	if (session_push(s, &ev))
+		wait_event_killable(s->stopq,
+				    READ_ONCE(w.go) || READ_ONCE(*dead));
+
+	spin_lock(&s->stop_lock);
+	list_del(&w.node);
+	spin_unlock(&s->stop_lock);
 }
 
 static int move_exec(struct perf_event *pe, u64 addr, bool enable)
@@ -266,6 +217,7 @@ static void step_end(struct tbp *t)
 static void on_work(struct callback_head *work)
 {
 	struct tbp *t = container_of(work, struct tbp, work);
+	struct ctfdbg_bp info = { .id = t->id, .type = t->type, .flags = t->flags };
 	struct pt_regs *regs = task_pt_regs(current);
 	__le32 insn;
 
@@ -284,7 +236,7 @@ static void on_work(struct callback_head *work)
 	}
 	mutex_unlock(&t->lock);
 
-	report_and_wait(t, regs);
+	bp_report(t->s, &info, t->hit_addr, &t->dead, regs);
 
 	/* 停住期间寄存器可能被 ptrace 改过，所以现在才取指计算 */
 	if (get_user(insn, (__le32 __user *)regs->pc) &&
@@ -297,7 +249,7 @@ static void on_work(struct callback_head *work)
 unlock:
 	mutex_unlock(&t->lock);
 	kref_put(&t->ref, tbp_free);
-	atomic_dec(&inflight);
+	bp_work_end();
 }
 
 /* 模块卸载时调用：此时已没有断点，等残留的 on_work 离开模块代码 */
@@ -465,7 +417,9 @@ int bp_add(struct session *s, struct ctfdbg_bp *a)
 	struct bp *b;
 	int ret;
 
-	if (a->flags & ~CTFDBG_BPF_STOP)
+	if (a->flags & ~(CTFDBG_BPF_STOP | CTFDBG_BPF_SHADOW))
+		return -EINVAL;
+	if ((a->flags & CTFDBG_BPF_SHADOW) && a->type != CTFDBG_BP_X)
 		return -EINVAL;
 	b = kzalloc(sizeof(*b), GFP_KERNEL);
 	if (!b)
@@ -495,6 +449,17 @@ int bp_add(struct session *s, struct ctfdbg_bp *a)
 	if (test_tsk_thread_flag(task, TIF_32BIT))
 		goto err_mm;
 #endif
+	if (a->flags & CTFDBG_BPF_SHADOW) {
+		mutex_lock(&s->lock);
+		a->id = s->next_id + 1;
+		a->addr = b->attr.bp_addr;
+		a->threads = 0;
+		ret = shadow_add(s, a, b->mm);
+		if (!ret)
+			s->next_id++;
+		mutex_unlock(&s->lock);
+		goto err_mm;		/* b 只用于参数检查 */
+	}
 	rcu_read_lock();
 	b->leader = task->group_leader;
 	get_task_struct(b->leader);
@@ -540,6 +505,8 @@ int bp_del(struct session *s, u32 id)
 		bp_free(b);
 		ret = 0;
 	}
+	if (!shadow_del(s, id))
+		ret = 0;
 	mutex_unlock(&s->lock);
 	return ret;
 }
@@ -559,6 +526,7 @@ int bp_sync(struct session *s)
 		if (err)
 			ret = err;
 	}
+	shadow_sync(s);
 	mutex_unlock(&s->lock);
 	return ret;
 }
@@ -566,21 +534,16 @@ int bp_sync(struct session *s)
 int bp_cont(struct session *s, pid_t tid)
 {
 	int ret = tid ? -ESRCH : 0;
-	struct tbp *t;
-	struct bp *b;
+	struct waiter *w;
 
-	mutex_lock(&s->lock);
-	list_for_each_entry(b, &s->bps, node) {
-		list_for_each_entry(t, &b->threads, node) {
-			if (tid && task_pid_nr(t->task) != tid)
-				continue;
-			if (!READ_ONCE(t->stopped))
-				continue;
-			WRITE_ONCE(t->stopped, false);
-			ret = 0;
-		}
+	spin_lock(&s->stop_lock);
+	list_for_each_entry(w, &s->stopped, node) {
+		if (tid && w->tid != tid)
+			continue;
+		WRITE_ONCE(w->go, true);
+		ret = 0;
 	}
-	mutex_unlock(&s->lock);
+	spin_unlock(&s->stop_lock);
 	wake_up_all(&s->stopq);
 	return ret;
 }

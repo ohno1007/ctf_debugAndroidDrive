@@ -20,6 +20,13 @@ static void (*p_unregister)(struct perf_event *);
 static int (*p_twork)(struct task_struct *, struct callback_head *,
 		      enum task_work_notify_mode);
 static void (*p_sync_tasks)(void);
+static int (*p_access_vm)(struct mm_struct *, unsigned long, void *, int,
+			  unsigned int);
+static long (*p_copy_user)(void *dst, const void __user *src, size_t n);
+static void (*p_step_on)(struct task_struct *);
+static void (*p_step_off)(struct task_struct *);
+static int (*p_mn_reg)(struct mmu_notifier *, struct mm_struct *);
+static void (*p_mn_unreg)(struct mmu_notifier *, struct mm_struct *);
 
 static int __nocfi find(const char *name, void *pp)
 {
@@ -49,7 +56,13 @@ int __nocfi sym_init(void)
 	    find("register_user_hw_breakpoint", &p_register) ||
 	    find("modify_user_hw_breakpoint", &p_modify) ||
 	    find("unregister_hw_breakpoint", &p_unregister) ||
-	    find("task_work_add", &p_twork))
+	    find("task_work_add", &p_twork) ||
+	    find("access_remote_vm", &p_access_vm) ||
+	    find("copy_from_user_nofault", &p_copy_user) ||
+	    find("user_enable_single_step", &p_step_on) ||
+	    find("user_disable_single_step", &p_step_off) ||
+	    find("mmu_notifier_register", &p_mn_reg) ||
+	    find("mmu_notifier_unregister", &p_mn_unreg))
 		return -ENOENT;
 
 	/* 可选：没有 CONFIG_TASKS_RCU 时不存在 */
@@ -91,4 +104,43 @@ void __nocfi sym_sync_tasks(void)
 		p_sync_tasks();
 	else
 		synchronize_rcu();
+}
+
+bool __nocfi sym_exists(const char *name)
+{
+	return p_lookup(name) != 0;
+}
+
+/* 让内核把 addr 所在页调入并映射 */
+int __nocfi sym_faultin(struct mm_struct *mm, unsigned long addr)
+{
+	u32 tmp;
+
+	return p_access_vm(mm, addr, &tmp, sizeof(tmp), FOLL_FORCE) ==
+	       sizeof(tmp) ? 0 : -EFAULT;
+}
+
+long __nocfi sym_copy_user_nofault(void *dst, const void __user *src, size_t n)
+{
+	return p_copy_user(dst, src, n);
+}
+
+void __nocfi sym_step_enable(struct task_struct *task)
+{
+	p_step_on(task);
+}
+
+void __nocfi sym_step_disable(struct task_struct *task)
+{
+	p_step_off(task);
+}
+
+int __nocfi sym_mn_register(struct mmu_notifier *mn, struct mm_struct *mm)
+{
+	return p_mn_reg(mn, mm);
+}
+
+void __nocfi sym_mn_unregister(struct mmu_notifier *mn, struct mm_struct *mm)
+{
+	p_mn_unreg(mn, mm);
 }

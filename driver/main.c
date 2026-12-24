@@ -74,6 +74,8 @@ static int ctfdbg_open(struct inode *inode, struct file *file)
 	init_waitqueue_head(&s->readq);
 	init_waitqueue_head(&s->stopq);
 	spin_lock_init(&s->ring_lock);
+	spin_lock_init(&s->stop_lock);
+	INIT_LIST_HEAD(&s->stopped);
 	file->private_data = s;
 	return 0;
 }
@@ -83,6 +85,7 @@ static int ctfdbg_release(struct inode *inode, struct file *file)
 	struct session *s = file->private_data;
 
 	bp_del(s, 0);
+	shadow_release();
 	session_put(s);
 	return 0;
 }

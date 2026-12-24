@@ -7,7 +7,7 @@
 #include <linux/types.h>
 
 #define CTFDBG_DEV		"/dev/ctfdbg"
-#define CTFDBG_ABI_VERSION	1
+#define CTFDBG_ABI_VERSION	2
 
 struct ctfdbg_info {
 	__u32 abi_version;
@@ -63,7 +63,7 @@ struct ctfdbg_vtop {
 	__aligned_u64 vaddr;
 	__aligned_u64 paddr;	/* out: 含页内偏移 */
 	__aligned_u64 map_size;	/* out: 该级页表映射大小 4K/64K/2M/1G... */
-	__aligned_u64 entry;	/* out: 原始页表项 */
+	__aligned_u64 entry;	/* out: 原始页表项；该页有影子页断点时为 0 */
 };
 
 /*
@@ -82,7 +82,11 @@ struct ctfdbg_read {
 };
 
 /* ---- 断点 ----
- * 每个观察点除占用一个观察点槽外，还占用一个执行断点槽(用于越过触发指令)。
+ * 执行断点有两种：
+ *   SHADOW  影子页断点：取指走带 BRK 的副本，数据读取走原页。不用 perf，
+ *           不占硬件槽，数量不限，自动覆盖所有线程
+ *   默认    硬件断点
+ * 观察点只有硬件实现。每个观察点除占用一个观察点槽外，还占用一个执行断点槽(用于越过触发指令)。
  * 槽不够时 BP_ADD 返回 ENOSPC。
  */
 #define CTFDBG_BP_R		0x1
@@ -91,6 +95,7 @@ struct ctfdbg_read {
 #define CTFDBG_BP_X		0x4
 
 #define CTFDBG_BPF_STOP		0x1	/* 命中后停住线程，直到 CONT */
+#define CTFDBG_BPF_SHADOW	0x2	/* 影子页断点，仅限 CTFDBG_BP_X */
 
 struct ctfdbg_bp {
 	__s32 pid;		/* 进程内任一线程，作用于所有线程 */
@@ -99,7 +104,7 @@ struct ctfdbg_bp {
 	__u32 len;		/* 执行断点固定为 4；观察点 1..8，不可跨 8 字节 */
 	__u32 flags;		/* CTFDBG_BPF_* */
 	__u32 id;		/* out */
-	__u32 threads;		/* out: 已安装的线程数 */
+	__u32 threads;		/* out: 已安装的线程数，影子页断点为 0 */
 };
 
 /* read() 每次返回整数个该结构；fd 支持 poll */
@@ -130,7 +135,7 @@ struct ctfdbg_event {
 #define CTFDBG_READ_PHYS	_IOWR(CTFDBG_IOC, 5, struct ctfdbg_read)
 #define CTFDBG_BP_ADD		_IOWR(CTFDBG_IOC, 6, struct ctfdbg_bp)
 #define CTFDBG_BP_DEL		_IOW(CTFDBG_IOC, 7, __u32)	/* id，0 = 全部 */
-#define CTFDBG_BP_SYNC		_IO(CTFDBG_IOC, 8)		/* 给新线程补装断点 */
+#define CTFDBG_BP_SYNC		_IO(CTFDBG_IOC, 8)		/* 给新线程补装断点，重装失效的影子页 */
 #define CTFDBG_CONT		_IOW(CTFDBG_IOC, 9, __s32)	/* tid，0 = 全部 */
 
 #endif

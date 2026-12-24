@@ -23,11 +23,14 @@
 #include <sys/user.h>
 #include <sys/wait.h>
 #include <elf.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "../driver/ctfdbg_uapi.h"
 
 static int fd, fails;
+static int xflags;			/* 执行断点用哪种实现 */
+static const char *kind = "硬件";
 #define CHECK(c, ...) do { \
 	int ok_ = !!(c); \
 	printf("%s: ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); puts(""); \
@@ -109,8 +112,12 @@ __attribute__((noinline)) uint64_t target_fn(uint64_t i)
 
 static void wait_go(void) { while (!sh->go) usleep(1000); sh->go = 0; }
 
+static int next_event(struct ctfdbg_event *e, int ms);
 static pid_t spawn(void (*fn)(void))
 {
+	struct ctfdbg_event e;
+
+	while (next_event(&e, 0)) ;		/* 丢掉上一项测试残留的事件 */
 	memset((void *)sh, 0, sizeof(*sh));
 	fflush(stdout);
 	pid_t p = fork();
@@ -137,6 +144,8 @@ static int add_bp(int pid, int type, uint64_t addr, int len, int flags,
 {
 	struct ctfdbg_bp b = { .pid = pid, .type = type, .addr = addr,
 			       .len = len, .flags = flags };
+	if (type == CTFDBG_BP_X)
+		b.flags |= xflags;
 	int r = ioctl(fd, CTFDBG_BP_ADD, &b) ? -errno : 0;
 
 	if (out)
@@ -315,7 +324,7 @@ static void test_xom(void)
 	sh->go = 1;
 	wait_done(3000);
 	while (next_event(&e, 0)) n++;
-	CHECK(sh->done && sh->result == 145 && n == 10, "只可执行页上的断点 (n=%d)", n);
+	CHECK(sh->done && sh->result == 145 && n == 10, "[%s] 只可执行页上的断点 (n=%d)", kind, n);
 	del_all();
 	reap(p);
 }
@@ -360,6 +369,7 @@ static void test_branches(void)
 
 	/* 避免编译器对两个独立符号的比较做假设 */
 	asm volatile("" : "+r"(start), "+r"(end));
+	memset(expect, 0, sizeof(expect));
 	count_by_ptrace(start, end, expect);
 	for (uint32_t *pc = start; pc < end; pc++) {
 		struct ctfdbg_event e;
@@ -390,6 +400,7 @@ static void test_branches(void)
 		del_all();
 		reap(p);
 	}
+	printf("[%s] ", kind);
 	CHECK(!bad && end - start > 100 && expect[0] == 1, "逐条指令下断，命中次数与 ptrace 单步一致 (%zu 条, %d 次命中)",
 	      (size_t)(end - start), total);
 }
@@ -413,7 +424,7 @@ static void test_trace(void)
 	int n = 0, ok = 1;
 	pid_t p = spawn(child_calls);
 
-	CHECK(!add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL), "执行断点安装");
+	CHECK(!add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL), "[%s] 执行断点安装", kind);
 	sh->go = 1;
 	wait_done(3000);
 	while (next_event(&e, 0)) {
@@ -421,7 +432,7 @@ static void test_trace(void)
 		      e.tid == p;
 		n++;
 	}
-	CHECK(ok && n == 100 && sh->done, "命中 100 次且 x0 正确 (n=%d)", n);
+	CHECK(ok && n == 100 && sh->done, "[%s] 命中 100 次且 x0 正确 (n=%d)", kind, n);
 	del_all();
 	reap(p);
 
@@ -444,7 +455,7 @@ static void test_trace(void)
 	wait_done(3000);
 	for (n = 0; next_event(&e, 0); n++)
 		;
-	CHECK(n == 300 && sh->done, "相邻和重复断点 (n=%d)", n);
+	CHECK(n == 300 && sh->done, "[%s] 相邻和重复断点 (n=%d)", kind, n);
 	del_all();
 	reap(p);
 }
@@ -459,13 +470,13 @@ static void test_stop(void)
 	sh->go = 1;
 	int ok = next_event(&e, 2000) && e.stopped;
 	usleep(100000);
-	CHECK(ok && sh->counter == 0, "命中后线程停住");
+	CHECK(ok && sh->counter == 0, "[%s] 命中后线程停住", kind);
 	tid = e.tid;
 	ok = !ioctl(fd, CTFDBG_CONT, &tid) && next_event(&e, 2000);
 	usleep(50000);
-	CHECK(ok && sh->counter == 1 && e.regs[0] == 1, "CONT 后运行到下次命中");
+	CHECK(ok && sh->counter == 1 && e.regs[0] == 1, "[%s] CONT 后运行到下次命中", kind);
 	del_all();
-	CHECK(wait_done(3000) && sh->counter == 100, "删除断点会放行停住的线程");
+	CHECK(wait_done(3000) && sh->counter == 100, "[%s] 删除断点会放行停住的线程", kind);
 	reap(p);
 
 	p = spawn(child_calls);
@@ -473,7 +484,7 @@ static void test_stop(void)
 	sh->go = 1;
 	next_event(&e, 2000);
 	close(fd);
-	CHECK(wait_done(3000), "关闭 fd 会放行停住的线程");
+	CHECK(wait_done(3000), "[%s] 关闭 fd 会放行停住的线程", kind);
 	fd = open(CTFDBG_DEV, O_RDWR);
 	reap(p);
 
@@ -485,7 +496,7 @@ static void test_stop(void)
 	int st, i;
 	for (i = 0; i < 2000 && waitpid(p, &st, WNOHANG) != p; i++)
 		usleep(1000);
-	CHECK(i < 2000, "停住的线程可以被 SIGKILL");
+	CHECK(i < 2000, "[%s] 停住的线程可以被 SIGKILL", kind);
 	del_all();
 }
 
@@ -522,7 +533,7 @@ static void test_threads(void)
 
 	while (sh->result != 1) usleep(1000);
 	add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, &b);
-	CHECK(b.threads == 5, "安装到全部线程 (%u)", b.threads);
+	CHECK(b.threads == (xflags ? 0 : 5), "[%s] 安装到全部线程 (%u)", kind, b.threads);
 	sh->result = 2;
 	while (sh->result != 3) usleep(1000);
 	CHECK(!ioctl(fd, CTFDBG_BP_SYNC), "BP_SYNC 覆盖新线程");
@@ -531,7 +542,7 @@ static void test_threads(void)
 	for (int i = 0; i < 30000 && !(sh->done && !next_event(&e, 0)); i++)
 		if (next_event(&e, 1)) { n++; lost = e.lost; }
 	(void)n;
-	CHECK(sh->done && sh->counter == 8000, "8 线程并发命中后全部完成");
+	CHECK(sh->done && sh->counter == 8000, "[%s] 8 线程并发命中后全部完成", kind);
 	/* 事件总数 = 成功序号 + 丢弃数 */
 	printf("  seq=%llu lost>=%llu\n", (unsigned long long)e.seq, (unsigned long long)lost);
 	CHECK(!ioctl(fd, CTFDBG_BP_SYNC), "清理已退出线程");
@@ -558,7 +569,7 @@ static void test_misc(void)
 	waitpid(p, &st, 0);
 	while (next_event(&e, 0)) n++;
 	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 42 && n == 1,
-	      "execve 后旧断点自动失效 (n=%d st=%x)", n, st);
+	      "[%s] execve 后旧断点自动失效 (n=%d st=%x)", kind, n, st);
 	del_all();
 
 	p = spawn(child_sleep);
@@ -569,8 +580,10 @@ static void test_misc(void)
 	      add_bp(getpid(), CTFDBG_BP_X, 0x1000, 4, 0, 0) == -EINVAL &&
 	      add_bp(999999, CTFDBG_BP_X, 0x1000, 4, 0, 0) == -ESRCH, "非法参数被拒绝");
 	struct ctfdbg_info inf;
-	ioctl(fd, CTFDBG_GET_INFO, &inf);
 	int i, r = 0;
+	if (xflags)
+		goto race;
+	ioctl(fd, CTFDBG_GET_INFO, &inf);
 	for (i = 0; i < 32 && !(r = add_bp(p, CTFDBG_BP_X, 0x1000 + i * 4, 4, 0, 0)); i++)
 		;
 	CHECK(i == (int)inf.num_brps && r == -ENOSPC, "槽用尽返回 ENOSPC (%d)", i);
@@ -593,6 +606,7 @@ static void test_misc(void)
 	reap(p);
 
 	/* 反复安装/删除/杀进程，配合命中，找竞态 */
+race:
 	for (i = 0; i < 400; i++) {
 		p = spawn(child_calls);
 		add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, i & 1, NULL);
@@ -605,7 +619,300 @@ static void test_misc(void)
 		reap(p);
 		while (next_event(&e, 0)) ;
 	}
-	CHECK(i == 400, "安装/删除/退出竞态 400 轮");
+	CHECK(i == 400, "[%s] 安装/删除/退出竞态 400 轮", kind);
+}
+
+/* ---- 影子页专属 ---- */
+#define PAGE_OF(p) ((uintptr_t)(p) & ~4095ul)
+
+/* 两页：第 0 页 f(x)=lit+x，字面量在同页；第 1 页同样内容 */
+static uint32_t *mkcode(uint32_t lit, int prot)
+{
+	uint32_t *m = mmap(0, 8192, 3, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	for (int k = 0; k < 2; k++) {
+		uint32_t *c = m + k * 1024;
+		c[0] = 0x18000081;	/* ldr w1, [pc, #16] */
+		c[1] = 0x8b010000;	/* add x0, x0, x1 */
+		c[2] = 0xd65f03c0;	/* ret */
+		c[4] = lit;
+	}
+	__builtin___clear_cache((char *)m, (char *)m + 8192);
+	mprotect(m, 8192, prot);
+	return m;
+}
+
+static uint32_t *code;
+typedef uint64_t (*fn_t)(uint64_t);
+
+static uint64_t sum_page(const void *p)
+{
+	uint64_t h = 1469598103934665603ull;
+
+	for (int i = 0; i < 512; i++)
+		h = (h ^ ((volatile uint64_t *)PAGE_OF(p))[i]) * 1099511628211ull;
+	return h;
+}
+
+/* 边执行被下断的函数边校验代码页 */
+static void child_selfcheck(void)
+{
+	uint64_t h = sum_page(target_fn);
+
+	sh->tid2 = 1;
+	wait_go();
+	for (int i = 0; i < 50; i++) {
+		char b[4096];
+		int pfd[2];
+
+		if (target_fn(i) != (uint64_t)i + 1) sh->result |= 1;
+		if (sum_page(target_fn) != h) sh->result |= 2;
+		/* 由内核 copy_from_user 读代码 */
+		pipe(pfd);
+		if (write(pfd[1], (void *)PAGE_OF(target_fn), 4096) != 4096 ||
+		    read(pfd[0], b, 4096) != 4096 ||
+		    memcmp(b, (void *)PAGE_OF(target_fn), 4096)) sh->result |= 4;
+		close(pfd[0]); close(pfd[1]);
+	}
+	sh->done = 1;
+	for (;;) pause();
+}
+
+static void child_literal(void)
+{
+	wait_go();
+	for (int i = 0; i < 100; i++)
+		if (((fn_t)code)(i) != 1000u + i) sh->result = 1;
+	sh->done = 1;
+	for (;;) pause();
+}
+
+/* 类似加壳：改写自己的代码页后继续执行 */
+static void child_patch(void)
+{
+	wait_go();
+	sh->result = ((fn_t)code)(0);
+	mprotect(code, 8192, 3);
+	code[4] = 2000;
+	mprotect(code, 8192, 5);
+	sh->done = 1;
+	wait_go();
+	sh->result = ((fn_t)code)(0);
+	sh->done = 2;
+	wait_go();
+	/* fork 的子进程不受影响，父进程仍正常 */
+	pid_t c = fork();
+	if (!c) _exit(((fn_t)code)(5) == 2005 ? 7 : 8);
+	int st;
+	waitpid(c, &st, 0);
+	sh->tid2 = st;
+	sh->result = ((fn_t)code)(1);
+	munmap(code, 8192);
+	sh->done = 3;
+	for (;;) pause();
+}
+
+static volatile int stop_all;
+static void *thr_exec(void *a)
+{
+	while (!stop_all) {
+		if (((fn_t)code)(3) != 1003) __sync_fetch_and_or(&sh->result, 1);
+		if (((fn_t)(code + 1024))(4) != 1004) __sync_fetch_and_or(&sh->result, 1);
+		__sync_fetch_and_add(&sh->counter, 1);
+	}
+	return a;
+}
+static void *thr_read(void *a)
+{
+	uint64_t h = (uint64_t)a;
+
+	while (!stop_all) {
+		if (sum_page(code) != h) __sync_fetch_and_or(&sh->result, 2);
+		usleep(100);
+	}
+	return a;
+}
+static void child_mixed(void)
+{
+	pthread_t t[5];
+	void *h = (void *)sum_page(code);
+
+	for (int i = 0; i < 3; i++) pthread_create(&t[i], 0, thr_exec, 0);
+	for (int i = 3; i < 5; i++) pthread_create(&t[i], 0, thr_read, h);
+	wait_go();
+	stop_all = 1;
+	for (int i = 0; i < 5; i++) pthread_join(t[i], 0);
+	sh->done = 1;
+	for (;;) pause();
+}
+
+/* 目标自己的 BRK 必须照常变成 SIGTRAP */
+static void on_trap(int s, siginfo_t *si, void *uc)
+{
+	(void)s; (void)si;
+	sh->tid2++;
+	((ucontext_t *)uc)->uc_mcontext.pc += 4;
+}
+static void child_brk(void)
+{
+	struct sigaction sa = { .sa_sigaction = on_trap, .sa_flags = SA_SIGINFO };
+
+	sigaction(SIGTRAP, &sa, 0);
+	wait_go();
+	for (int i = 0; i < 10; i++) ((fn_t)code)(0);
+	sh->done = 1;
+	for (;;) pause();
+}
+
+/* 8 线程各 1000 次，最后单独再执行一次用来取回最终的丢弃计数 */
+static void *thr_hot(void *a)
+{
+	for (int i = 0; i < 1000; i++) ((fn_t)code)(i);
+	return a;
+}
+static void child_hot(void)
+{
+	pthread_t t[8];
+
+	wait_go();
+	for (int i = 0; i < 8; i++) pthread_create(&t[i], 0, thr_hot, 0);
+	for (int i = 0; i < 8; i++) pthread_join(t[i], 0);
+	sh->done = 1;
+	wait_go();
+	((fn_t)code)(0);
+	sh->done = 2;
+	for (;;) pause();
+}
+
+static void test_hot(int off, const char *what, int exact)
+{
+	struct ctfdbg_event e, first = { 0 };
+	pid_t p = spawn(child_hot);
+
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)(code + off), 4, 0, NULL);
+	sh->go = 1;
+	while (!sh->done || first.seq == 0) {
+		if (next_event(&e, 5) && !first.seq) first = e;
+	}
+	while (next_event(&e, 0)) ;
+	sh->go = 1;
+	next_event(&e, 2000);
+	long total = e.seq + e.lost - first.seq - first.lost;	/* 不含最后一次 */
+	CHECK(!exact || total == 8000, "8 线程热点函数，%s：命中 %ld/8000", what, total);
+	del_all();
+	reap(p);
+}
+
+static int drain(void) { struct ctfdbg_event e; int n = 0; while (next_event(&e, 0)) n++; return n; }
+
+static void test_shadow(void)
+{
+	uint32_t want[4], got[4];
+	pid_t p = spawn(child_selfcheck);
+	int n, r;
+
+	while (!sh->tid2) usleep(1000);
+	memcpy(want, target_fn, 16);
+	r = add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL);
+	CHECK(!r && rd(CTFDBG_READ_MEM, p, (uintptr_t)target_fn, got, 16) == 16 &&
+	      !memcmp(want, got, 16), "驱动读内存得到原始代码");
+	struct ctfdbg_vtop t = { .pid = p, .vaddr = (uintptr_t)target_fn };
+	CHECK(!ioctl(fd, CTFDBG_VTOP, &t) &&
+	      rd(CTFDBG_READ_PHYS, 0, t.paddr, got, 16) == 16 &&
+	      !memcmp(want, got, 16), "vtop 得到原始物理页");
+	sh->go = 1;
+	r = wait_done(5000);
+	n = drain();
+	CHECK(r && !sh->result && n == 50, "边命中边自校验，代码始终是原样 (n=%d err=%d)", n, (int)sh->result);
+	/* 已知限制：经 /proc/pid/mem 读取走 GUP，如实记录 */
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/%d/mem", p);
+	int m = open(path, O_RDONLY);
+	target_fn(0);
+	r = pread(m, got, 16, (uintptr_t)target_fn);
+	close(m);
+	printf("  /proc/pid/mem 读到%s\n", r == 16 && !memcmp(want, got, 16) ? "原始代码" : "影子页(可被探测)");
+	del_all();
+	reap(p);
+
+	code = mkcode(1000, PROT_READ | PROT_EXEC);
+	for (int k = 0; k < 2; k++) {
+		p = spawn(child_literal);
+		add_bp(p, CTFDBG_BP_X, (uintptr_t)(code + k), 4, 0, NULL);
+		sh->go = 1;
+		r = wait_done(5000);
+		n = drain();
+		CHECK(r && !sh->result && n == 100, "代码读同页字面量，断点在+%d (n=%d)", k * 4, n);
+		del_all();
+		reap(p);
+	}
+
+	test_hot(0, "模拟指令", 1);
+	test_hot(1, "单步指令", 0);
+
+	p = spawn(child_mixed);
+	usleep(20000);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)code, 4, 0, NULL);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)(code + 1), 4, 0, NULL);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)(code + 1024), 4, 0, NULL);
+	uint64_t c0 = sh->counter;
+	n = 0;
+	for (int i = 0; i < 100; i++) { n += drain(); usleep(10000); if (i % 10 == 0) ioctl(fd, CTFDBG_BP_SYNC); }
+	uint64_t c1 = sh->counter;
+	sh->go = 1;
+	r = wait_done(5000);
+	CHECK(r && !sh->result && c1 > c0 + 10 && n > 10,
+	      "3 线程执行 + 2 线程校验 (执行 %llu 次, 命中 %d, err=%d)", (unsigned long long)(c1 - c0), n, (int)sh->result);
+	del_all();
+	reap(p);
+
+	p = spawn(child_patch);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)code, 4, 0, NULL);
+	sh->go = 1;
+	r = wait_done(3000) && sh->result == 1000 && drain() == 1;
+	ioctl(fd, CTFDBG_BP_SYNC);
+	sh->go = 1;
+	for (n = 0; sh->done < 2 && n < 3000; n++) usleep(1000);
+	n = drain();
+	CHECK(r && sh->result == 2000 && n == 1, "mprotect 改写代码后重装 (r=%d n=%d result=%d)", r, n, (int)sh->result);
+	sh->go = 1;
+	for (n = 0; sh->done < 3 && n < 3000; n++) usleep(1000);
+	CHECK(sh->done == 3 && sh->result == 2001 && WIFEXITED(sh->tid2) && WEXITSTATUS(sh->tid2) == 7,
+	      "fork 与 munmap (st=%x)", sh->tid2);
+	CHECK(!ioctl(fd, CTFDBG_BP_SYNC), "映射消失后 SYNC 无副作用");
+	del_all();
+	reap(p);
+
+	mprotect(code, 8192, 3);
+	code[1] = 0xd4200000;		/* 目标自带的 brk #0 */
+	mprotect(code, 8192, 5);
+	for (int k = 0; k < 2; k++) {
+		p = spawn(child_brk);
+		add_bp(p, CTFDBG_BP_X, (uintptr_t)(code + k), 4, 0, NULL);
+		sh->go = 1;
+		r = wait_done(3000);
+		n = drain();
+		CHECK(r && sh->tid2 == 10 && n == 10, "目标自带 BRK 仍收到 SIGTRAP，断点在+%d (n=%d trap=%d)", k * 4, n, sh->tid2);
+		del_all();
+		reap(p);
+	}
+	munmap(code, 8192);
+
+	/* 数量不受硬件槽限制，且不占槽 */
+	struct ctfdbg_info inf;
+	ioctl(fd, CTFDBG_GET_INFO, &inf);
+	p = spawn(child_calls);
+	uint32_t *b = (uint32_t *)branches;
+	for (n = 0; n < 64 && !add_bp(p, CTFDBG_BP_X, (uintptr_t)(b + n), 4, 0, NULL); n++) ;
+	xflags = 0;
+	for (r = 0; r < 32 && !add_bp(p, CTFDBG_BP_X, 0x1000 + r * 4, 4, 0, NULL); r++) ;
+	xflags = CTFDBG_BPF_SHADOW;
+	CHECK(n == 64 && r == (int)inf.num_brps, "64 个影子页断点，硬件槽仍全部空闲 (%d/%d)", r, inf.num_brps);
+	sh->go = 1;
+	CHECK(wait_done(3000), "目标运行正常");
+	del_all();
+	reap(p);
+	CHECK(add_bp(getpid(), CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL) == -EINVAL, "拒绝调试自己");
 }
 
 int main(int argc, char **argv)
@@ -642,6 +949,16 @@ int main(int argc, char **argv)
 		test_stop();
 		test_threads();
 		test_misc();
+		xflags = CTFDBG_BPF_SHADOW;
+		kind = "影子页";
+		test_branches();
+		test_xom();
+		test_trace();
+		test_stop();
+		test_threads();
+		test_misc();
+		test_shadow();
+		xflags = 0;
 		pid_t p = spawn(child_calls);
 		char s[16], a[32];
 		add_bp(p, CTFDBG_BP_X, 0x1000, 4, 0, 0);
@@ -664,7 +981,7 @@ int main(int argc, char **argv)
 	static char log[1 << 20];
 	int n = klogctl(3, log, sizeof(log) - 1);
 	log[n > 0 ? n : 0] = 0;
-	const char *bad[] = { "WARNING:", "BUG:", "Oops", "CFI failure", "ctfdbg: bp" };
+	const char *bad[] = { "WARNING:", "BUG:", "Oops", "CFI failure", "ctfdbg: bp", "hooks failed", "not found", "Unknown symbol", "Bad page", "Bad rss" };
 	int dirty = 0;
 	for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
 		char *q = strstr(log, bad[i]);

@@ -238,7 +238,7 @@ static int walk_locked(struct mm_struct *mm, unsigned long va, struct walk *w)
 }
 
 /* pfn 是带线性映射的系统内存；设备内存和 no-map 保留区返回 false */
-static bool pfn_is_ram(unsigned long pfn)
+bool pfn_is_ram(unsigned long pfn)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
 	return pfn_valid(pfn) && pfn_is_map_memory(pfn);
@@ -254,6 +254,7 @@ static int walk_user(struct mm_struct *mm, unsigned long va, struct walk *w,
 	struct vm_area_struct *vma;
 	struct page *head;
 	struct walk again;
+	struct page *orig;
 	int ret;
 
 	if (mmap_read_lock_killable(mm))
@@ -261,6 +262,20 @@ static int walk_user(struct mm_struct *mm, unsigned long va, struct walk *w,
 	vma = find_vma(mm, va);
 	if (!vma || va < vma->vm_start) {
 		ret = -EFAULT;
+		goto unlock;
+	}
+
+	/* 影子页断点生效时页表指向副本，读取方要的是原页 */
+	orig = shadow_orig_page(mm, va);
+	if (orig) {
+		w->pfn = page_to_pfn(orig);
+		w->size = PAGE_SIZE;
+		w->entry = 0;
+		if (pagep)
+			*pagep = orig;
+		else
+			put_page(orig);
+		ret = 0;
 		goto unlock;
 	}
 
@@ -310,6 +325,10 @@ int mem_vtop(struct ctfdbg_vtop *a)
 	a->paddr = ((u64)w.pfn << PAGE_SHIFT) | offset_in_page(va);
 	a->map_size = w.size;
 	a->entry = w.entry;
+	if (!w.entry) {		/* 影子页：代码页的权限按 r-x 报告 */
+		a->prot = CTFDBG_PROT_R | CTFDBG_PROT_X;
+		return 0;
+	}
 	/* 块映射与页映射的属性位位置相同 */
 	a->prot = (w.entry & PTE_USER ? CTFDBG_PROT_R : 0) |
 		  (w.entry & PTE_WRITE ? CTFDBG_PROT_W : 0) |

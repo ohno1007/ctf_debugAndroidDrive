@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../driver/ctfdbg_uapi.h"
@@ -320,16 +321,28 @@ static void on_sigint(int sig)
 	quit = 1;
 }
 
+static uint64_t time_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000ull + ts.tv_nsec / 1000000;
+}
+
 static int cmd_bp(int pid, int argc, char **argv)
 {
 	struct ctfdbg_bp bp = { .pid = pid, .len = 4 };
 	struct sigaction sa = { .sa_handler = on_sigint };
 	struct pollfd pfd = { .fd = fd, .events = POLLIN };
 	unsigned long max = 0, seen = 0;
+	uint64_t synced = time_ms();
 	struct ctfdbg_event ev;
 	int i;
 
-	if (!strcmp(argv[0], "x"))
+	if (!strcmp(argv[0], "x")) {
+		bp.type = CTFDBG_BP_X;
+		bp.flags = CTFDBG_BPF_SHADOW;
+	} else if (!strcmp(argv[0], "hx"))
 		bp.type = CTFDBG_BP_X;
 	else if (!strcmp(argv[0], "r"))
 		bp.type = CTFDBG_BP_R;
@@ -338,7 +351,7 @@ static int cmd_bp(int pid, int argc, char **argv)
 	else if (!strcmp(argv[0], "rw"))
 		bp.type = CTFDBG_BP_RW;
 	else {
-		fprintf(stderr, "断点类型应为 x/r/w/rw\n");
+		fprintf(stderr, "断点类型应为 x/hx/r/w/rw\n");
 		return 1;
 	}
 	bp.addr = parse_addr(pid, argv[1]);
@@ -362,25 +375,31 @@ static int cmd_bp(int pid, int argc, char **argv)
 			fprintf(stderr, "硬件断点槽已用完\n");
 		die("BP_ADD");
 	}
-	printf("bp%u %s @ %llx，已装到 %u 个线程，Ctrl-C 结束\n", bp.id,
-	       type_str(bp.type), (ull)bp.addr, bp.threads);
+	if (bp.flags & CTFDBG_BPF_SHADOW)
+		printf("bp%u exec(影子页) @ %llx，Ctrl-C 结束\n", bp.id,
+		       (ull)bp.addr);
+	else
+		printf("bp%u %s(硬件) @ %llx，已装到 %u 个线程，Ctrl-C 结束\n",
+		       bp.id, type_str(bp.type), (ull)bp.addr, bp.threads);
 	fflush(stdout);
 
 	while (!quit && (!max || seen < max)) {
-		/* 定期给新创建的线程补装 */
 		int n = poll(&pfd, 1, 200);
 
 		if (n < 0)
 			break;
-		if (n == 0) {
+		/* 定期给新线程补装硬件断点、重装失效的影子页，事件密集时也不能停 */
+		if (time_ms() - synced >= 200) {
+			synced = time_ms();
 			if (kill(pid, 0) && errno == ESRCH) {
 				printf("目标进程已退出\n");
 				break;
 			}
 			if (ioctl(fd, CTFDBG_BP_SYNC))
 				perror("BP_SYNC");
-			continue;
 		}
+		if (n == 0)
+			continue;
 		if (read(fd, &ev, sizeof(ev)) != sizeof(ev))
 			break;
 		print_event(&ev);
@@ -403,7 +422,8 @@ static int usage(void)
 		"  ctfdbg readp PADDR LEN                   读物理地址\n"
 		"  ctfdbg dump  PID START END FILE          导出一段内存\n"
 		"  ctfdbg dumpso PID MODULE FILE            导出整个模块\n"
-		"  ctfdbg bp    PID x|r|w|rw ADDR [-l LEN] [-s] [-n N]\n"
+		"  ctfdbg bp    PID x|hx|r|w|rw ADDR [-l LEN] [-s] [-n N]\n"
+		"               x 影子页执行断点  hx 硬件执行断点  r/w/rw 硬件观察点\n"
 		"               -s 命中时停住线程  -n 命中 N 次后退出\n"
 		"ADDR 可写成 0x7a00001234 或 libfoo.so+0x1234\n");
 	return 2;
