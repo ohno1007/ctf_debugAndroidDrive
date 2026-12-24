@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* A64 指令：计算下一条地址，以及在内核中模拟常见指令 */
+/* A64 指令：计算下一条地址、在内核中模拟、改写成可在别处执行的形式 */
 #include <linux/uaccess.h>
 #include <asm/ptrace.h>
 
@@ -100,7 +100,7 @@ static void set_reg_sp(struct pt_regs *regs, u32 n, u64 val)
 
 /*
  * 在目标线程的可睡眠上下文中模拟一条指令。返回 false 表示不支持或访存失败，
- * 此时寄存器未被改动，应改用单步。只收录函数入口和跳转处常见的指令。
+ * 此时寄存器未被改动，应改用 XOL。收录全部普通跳转，以及函数入口处常见的指令。
  */
 bool insn_emulate(struct pt_regs *regs, u32 insn)
 {
@@ -118,16 +118,14 @@ bool insn_emulate(struct pt_regs *regs, u32 insn)
 			regs->regs[30] = regs->pc + 4;
 		goto done;
 	}
-	/* B.cond、CBZ/CBNZ、TBZ/TBNZ */
-	if ((insn & 0xff000010) == 0x54000000 || (insn & 0x7c000000) == 0x34000000) {
+	/* B.cond/BC.cond、CBZ/CBNZ、TBZ/TBNZ */
+	if ((insn & 0xff000000) == 0x54000000 || (insn & 0x7c000000) == 0x34000000) {
 		next = next_pc(regs, insn);
 		goto done;
 	}
 	/* BR、BLR、RET (不含 PAC 变体，那需要真正做校验) */
 	if ((insn & 0xff9ffc1f) == 0xd61f0000 && ((insn >> 21) & 3) != 3) {
-		next = reg(regs, rn);
-		if (next >= TASK_SIZE_64)
-			return false;	/* 带 tag 或非法，交给硬件 */
+		next = sign_extend64(reg(regs, rn), 55);	/* TBI */
 		if (((insn >> 21) & 3) == 1)
 			regs->regs[30] = regs->pc + 4;
 		goto done;
@@ -214,4 +212,87 @@ done:
 	/* 间接跳转后的 BTI 状态只对紧跟的一条指令有效 */
 	regs->pstate &= ~PSR_BTYPE_MASK;
 	return true;
+}
+
+/*
+ * 判断一条指令越过断点的方式。除 "跳转/异常/系统" 类和字面量加载外，A64 指令
+ * 都不依赖自身地址，可以原样挪走。
+ */
+enum insn_kind insn_plan(u32 insn, struct insn_plan *p)
+{
+	u32 rt = insn & 0x1f, opc = insn >> 30;
+
+	memset(p, 0, sizeof(*p));
+	p->insn = insn;
+	p->scratch = -1;
+
+	if ((insn & 0x1f000000) == 0x10000000)		/* ADR、ADRP */
+		return INSN_EMULATE;
+
+	/* 字面量加载：借一个通用寄存器放地址，事后还原 */
+	if ((insn & 0x3b000000) == 0x18000000) {
+		static const u32 gpr[] = { 0xb9400000, 0xf9400000, 0xb9800000 };
+		static const u32 simd[] = { 0xbd400000, 0xfd400000, 0x3dc00000 };
+		bool v = insn & BIT(26);
+
+		if (opc == 3) {
+			if (v)
+				return INSN_REJECT;	/* 未定义 */
+			p->insn = 0xd503201f;		/* PRFM 当 NOP */
+			return INSN_XOL;
+		}
+		p->scratch = !v && rt == 0 ? 1 : 0;
+		p->is_literal = true;
+		p->literal = (s64)sign_extend32(insn >> 5, 18) << 2;
+		p->insn = (v ? simd : gpr)[opc] | p->scratch << 5 | rt;
+		return INSN_XOL;
+	}
+
+	if ((insn & 0x1c000000) != 0x14000000)
+		return INSN_XOL;
+
+	/* 以下是跳转/异常/系统类 */
+	if ((insn & 0xffe0001f) == 0xd4200000)
+		return INSN_BRK;
+	if ((insn & 0xff000000) == 0xd5000000)		/* 系统指令、屏障、hint */
+		return INSN_XOL;
+	if ((insn & 0x7c000000) == 0x14000000 ||	/* B、BL */
+	    (insn & 0xff000000) == 0x54000000 ||	/* B.cond、BC.cond */
+	    (insn & 0x7c000000) == 0x34000000)		/* CBZ、TBZ */
+		return INSN_EMULATE;
+	if ((insn & 0xfe000000) == 0xd6000000) {
+		u32 op = (insn >> 21) & 0xf, rn = (insn >> 5) & 0x1f;
+		bool key_b = insn & BIT(10), z = !(op & 8);
+
+		if (((insn >> 16) & 0x1f) != 0x1f || (op & 7) > 2)
+			return INSN_REJECT;	/* ERET、DRPS 等 */
+		if (!((insn >> 10) & 0x3f))
+			return op <= 2 && !rt ? INSN_EMULATE : INSN_REJECT;
+		if (((insn >> 11) & 0x1f) != 1)
+			return INSN_REJECT;
+
+		/* PAC 跳转拆成 AUT* 加普通跳转：槽里只做校验，结果取出后再跳 */
+		p->auth = true;
+		p->link = (op & 7) == 1;
+		if ((op & 7) == 2) {			/* RETAA、RETAB */
+			if (op != 2 || rn != 31 || rt != 31)
+				return INSN_REJECT;
+			p->scratch = 30;
+			p->insn = 0xdac11000 | 31 << 5 | 30;
+		} else {
+			if (rn == 31)
+				return INSN_REJECT;
+			p->scratch = rn;
+			p->insn = z ? 0xdac133e0 | rn :
+				      0xdac11000 | rt << 5 | rn;
+		}
+		if (key_b)
+			p->insn |= BIT(10);
+		return INSN_XOL;
+	}
+	/*
+	 * SVC：clone 出的线程会从槽位里开始跑，信号打断时的重启判断也依赖 pc，
+	 * 无法挪走。其余为 HVC/SMC/HLT 和本驱动不认识的新跳转指令。
+	 */
+	return INSN_REJECT;
 }

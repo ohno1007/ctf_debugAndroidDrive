@@ -17,6 +17,14 @@ build_one() {
 			mkdir /build
 			cp /src/*.[ch] /src/Kbuild /src/Makefile /build
 			make -C /build
+			# 真机的 GKI 只导出 KMI 列表里的符号，DDK 的内核没有裁剪，所以要单独查
+			cat "$KDIR"/source/android/abi_gki_aarch64* \
+			    "$KDIR"/source/gki/aarch64/symbols/* 2>/dev/null |
+				grep -av "[<(]" | tr -d " \t" | sort -u >/tmp/kmi || true
+			grep -qx module_layout /tmp/kmi || { echo "error: 找不到 KMI 符号列表"; exit 1; }
+			llvm-nm -u /build/ctfdbg.ko | awk "{print \$2}" | sort -u >/tmp/undef
+			bad=$(comm -23 /tmp/undef /tmp/kmi)
+			[ -z "$bad" ] || { echo "error: 不在 KMI 列表中:" $bad; exit 1; }
 			llvm-strip -d -o "/out/$1" /build/ctfdbg.ko
 			chown "$2" "/out/$1"' _ "ctfdbg-$kmi.ko" "$(id -u):$(id -g)" >"$log" 2>&1
 	then

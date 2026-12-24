@@ -2,22 +2,29 @@
 /*
  * 影子页执行断点。
  *
- * 给断点所在代码页做一份副本，在副本里写 BRK。页表在三种视图间切换：
+ * 给断点所在代码页做一份副本，在副本里写 BRK。页表在两种视图间切换：
  *
- *   EXEC  副本，只可执行    平时状态。读取它会缺页 -> DATA
+ *   EXEC  副本，只可执行      读取它会缺页 -> DATA
  *   DATA  原页，只读不可执行  取指会缺页 -> EXEC
- *   ORIG  原页，可读可执行   仅在有线程单步越过断点时短暂使用，这期间其他
- *                          线程会漏过断点，所以常见指令优先在内核里模拟
  *
- * 因此目标读自己的代码总是得到原始字节。
+ * 因此目标读自己的代码总是得到原始字节，而执行到的永远是副本：任何时刻都没有
+ * "可执行的原页"，多线程并发也不会漏过断点。
  *
- * 挂接点都是 kprobe：
- *   缺页入口                 切换视图
- *   arm64_force_sig_fault    截获 BRK 与单步陷阱，不让它们变成 SIGTRAP
+ * 越过断点时，原指令优先在内核里模拟，否则挪到槽位执行(XOL)：槽位内容为
+ * [指令][BRK]，执行完再次陷入，由驱动把 pc 改回原处。槽位放在 vDSO 代码页尾部
+ * 的空白里，且只写进它的影子副本，所以 maps 和 vDSO 的可读内容都不变。槽位只与
+ * 指令内容有关，返回地址记在每个线程自己的 struct xol 里，多线程可共用。
+ *
+ * 挂接点：
+ *   缺页入口(kprobe)     切换视图
+ *   BRK                  register_user_break_hook；6.17 起该接口被移除，改用
+ *                        kprobe 截获 arm64_force_sig_fault
+ *   get_signal(kprobe)   投递信号前把槽位里的 pc 改回原处
+ *   __get_user_pages     (kprobe) 让 /proc/pid/mem 等也读到原页
  *
  * 副本不归 mm 管理(没有 rmap 和 rss 记账)，绝不能被内核的其他路径碰到。为此用
  * mmu_notifier：内核要改动映射(munmap/mprotect/回收/fork/退出...)之前先放回
- * 原页，之后由 shadow_sync() 重新安装。
+ * 原页，结束后再重新安装。
  *
  * 不变式：sp->shadow 非空(已安装) 且持有 sh_lock 时，对应页表不会被释放，因为
  * 释放页表前必须先经过 notifier，而它要拿 sh_lock。
@@ -38,10 +45,22 @@
 
 #include "ctfdbg.h"
 
-#define SHADOW_BRK	0xd42d5a00u	/* brk #0x6ad0 */
+#define BRK_IMM		0x6ad0
+#define SHADOW_BRK	(0xd4200000u | BRK_IMM << 5)
 #define IS_BRK(insn)	(((insn) & 0xffe0001f) == 0xd4200000)
 
-enum view { VIEW_EXEC, VIEW_DATA, VIEW_ORIG };
+#define MAX_SLOTS	96
+#define SLOT_SIZE	8
+/* 留给临时用途(代码读同页数据)的槽位，不给断点预留 */
+#define SPARE_SLOTS	8
+
+enum view { VIEW_EXEC, VIEW_DATA };
+
+struct slot {
+	u32 insn;		/* 0 为空闲 */
+	int pins;		/* 预留它的断点数 */
+	int users;		/* 正在里面的线程数 */
+};
 
 struct shadow_mm {
 	struct mmu_notifier mn;
@@ -50,6 +69,12 @@ struct shadow_mm {
 	struct mm_struct *mm;
 	int invalidating;		/* 进行中的 invalidate 区间数 */
 	bool released;
+	bool rearm;			/* 有页被 notifier 卸下，待重装 */
+
+	struct shadow_page *xol;	/* vDSO 代码页，也在 pages 里 */
+	unsigned int slot_off;		/* 首个槽位的页内偏移 */
+	int nslots;
+	struct slot slots[MAX_SLOTS];
 };
 
 struct shadow_page {
@@ -61,7 +86,6 @@ struct shadow_page {
 	struct page *shadow;		/* 非空表示已安装 */
 	pte_t orig_pte;
 	enum view view;
-	int steppers;
 };
 
 struct shadow_bp {
@@ -71,27 +95,43 @@ struct shadow_bp {
 	struct shadow_page *sp;
 	struct ctfdbg_bp info;
 	u64 serial;			/* 全局唯一，供遍历时续接 */
+	int slot;			/* 预留的槽位，-1 为无 */
 	bool dead;
 };
 
-/* 正在单步的线程 */
-struct stepper {
-	struct list_head node;		/* sh_steppers */
+/* 线程越过断点途中的状态 */
+enum xol_state {
+	XOL_IN_SLOT,		/* 正在槽位里 */
+	XOL_REWOUND,		/* 被信号打断并退回原处，再次命中时不重复上报 */
+	XOL_PASS_BRK,		/* 目标自己的 BRK，下次命中放行给内核 */
+};
+
+struct xol {
+	struct list_head node;		/* sh_xols */
 	struct task_struct *task;
-	struct shadow_page *sp;		/* 页对象已删除时为 NULL */
+	struct shadow_mm *sm;		/* 仅 XOL_IN_SLOT 有效 */
+	enum xol_state state;
+	int slot;
+	unsigned long pc, sp;		/* 原指令地址及当时的 sp */
+	struct insn_plan plan;
+	u64 saved;			/* scratch 的原值 */
 };
 
 /* 从 kprobe 推迟到目标线程可睡眠上下文的工作 */
 struct deferred {
 	struct callback_head work;
+	struct list_head node;		/* sh_deferred */
+	struct task_struct *task;	/* 即将运行它的线程自身，无需引用 */
+	bool in_signal;			/* 排队后又进入了 get_signal() */
 	unsigned long pc;
-	bool hit;			/* true: 命中断点；false: 仅单步 */
+	bool hit;			/* true: 命中断点；false: 只需越过该指令 */
 };
 
 static DEFINE_MUTEX(sh_mutex);		/* 串行化增删和重装 */
 static DEFINE_SPINLOCK(sh_lock);	/* 保护以下全部状态 */
 static LIST_HEAD(sh_mms);
-static LIST_HEAD(sh_steppers);
+static LIST_HEAD(sh_xols);
+static LIST_HEAD(sh_deferred);
 static u64 sh_serial;
 static int sh_nr_bps;			/* 仅由 sh_mutex 保护 */
 static bool sh_hooked;			/* 同上 */
@@ -134,14 +174,19 @@ static void pte_replace(struct mm_struct *mm, unsigned long va, pte_t *ptep,
 {
 	unsigned long arg = __TLBI_VADDR(va, ASID(mm));
 
-	ptep_get_and_clear(mm, va, ptep);
+#ifdef CONFIG_ARM64_CONTPTE
+	ptep_get_and_clear(mm, va, ptep);	/* 顺带拆开连续映射 */
+#else
+	/* 6.1 GKI 的 ptep_get_and_clear 引用了未导出符号 */
+	xchg_relaxed(&pte_val(*ptep), 0);
+#endif
 	dsb(ishst);
 	__tlbi(vale1is, arg);
 	__tlbi_user(vale1is, arg);
 	dsb(ish);
 	/* 不用 set_pte_at：它在旧内核里引用未导出的 mte_sync_tags */
 	if (!(pte_val(pte) & PTE_UXN))
-		__sync_icache_dcache(pte);
+		sym_sync_icache(pte);
 	set_pte(ptep, pte);
 	dsb(ishst);
 	isb();
@@ -161,9 +206,6 @@ static pte_t view_pte(struct shadow_page *sp, enum view view)
 		return pfn_pte(page_to_pfn(sp->shadow), __pgprot(v));
 	case VIEW_DATA:
 		v |= PTE_USER | PTE_UXN;
-		break;
-	case VIEW_ORIG:
-		v = (v | PTE_USER) & ~PTE_UXN;
 		break;
 	}
 	return pfn_pte(page_to_pfn(sp->orig), __pgprot(v));
@@ -235,25 +277,131 @@ static struct shadow_page *find_page_in(struct shadow_mm *sm, unsigned long va)
 	return NULL;
 }
 
-static struct stepper *find_stepper(struct task_struct *task)
+static u32 page_insn(struct page *page, unsigned long pc)
 {
-	struct stepper *st;
+	return le32_to_cpu(*(__le32 *)(page_address(page) + offset_in_page(pc)));
+}
 
-	list_for_each_entry(st, &sh_steppers, node)
-		if (st->task == task)
-			return st;
+/* ---- XOL 槽位，均持有 sh_lock ---- */
+
+static unsigned long slot_va(struct shadow_mm *sm, int i)
+{
+	return sm->xol->va + sm->slot_off + i * SLOT_SIZE;
+}
+
+static void slot_write(struct shadow_mm *sm, struct page *page, int i)
+{
+	__le32 *p = page_address(page) + sm->slot_off + i * SLOT_SIZE;
+
+	p[0] = cpu_to_le32(sm->slots[i].insn);
+	p[1] = cpu_to_le32(SHADOW_BRK);
+}
+
+/* 找到或新建内容为 insn 的槽位，没有空位返回 -1 */
+static int slot_get(struct shadow_mm *sm, u32 insn, bool pin)
+{
+	int i, empty = -1, pinned = 0;
+	void *p;
+
+	for (i = 0; i < sm->nslots; i++) {
+		struct slot *sl = &sm->slots[i];
+
+		if (sl->insn == insn)
+			break;
+		if (sl->pins)
+			pinned++;
+		else if (!sl->users && empty < 0)
+			empty = i;
+	}
+	if (i == sm->nslots) {
+		if (empty < 0 || (pin && pinned >= sm->nslots - SPARE_SLOTS))
+			return -1;
+		i = empty;
+		sm->slots[i].insn = insn;
+		if (sm->xol->shadow) {
+			slot_write(sm, sm->xol->shadow, i);
+			p = page_address(sm->xol->shadow) + sm->slot_off +
+			    i * SLOT_SIZE;
+			/* 槽位可能跨缓存行，逐条指令清理 */
+			asm volatile("dc cvau, %0\n dc cvau, %1\n dsb ish\n"
+				     "ic ialluis\n dsb ish\n isb"
+				     : : "r" (p), "r" (p + 4) : "memory");
+		}
+	}
+	if (pin)
+		sm->slots[i].pins++;
+	return i;
+}
+
+static void xol_free(struct xol *x)
+{
+	if (x->state == XOL_IN_SLOT && x->sm)
+		x->sm->slots[x->slot].users--;
+	list_del(&x->node);
+	put_task_struct(x->task);
+	kfree(x);
+}
+
+/* 当前线程停在 pc 处的槽位里(指令前或指令后)时返回其记录 */
+static struct xol *xol_at(unsigned long pc)
+{
+	struct xol *x;
+
+	list_for_each_entry(x, &sh_xols, node)
+		if (x->task == current && x->state == XOL_IN_SLOT && x->sm &&
+		    (pc & ~7UL) == slot_va(x->sm, x->slot))
+			return x;
 	return NULL;
 }
 
-static void stepper_free(struct stepper *st)
+/* 槽位里的指令已执行完，回到原来的控制流 */
+static void xol_finish(struct xol *x, struct pt_regs *regs)
 {
-	struct shadow_page *sp = st->sp;
+	struct insn_plan *p = &x->plan;
+	u64 next = x->pc + 4;
 
-	list_del(&st->node);
-	if (sp && !--sp->steppers)
-		set_view(sp, VIEW_EXEC);
-	put_task_struct(st->task);
-	kfree(st);
+	if (p->auth)
+		next = regs->regs[p->scratch];
+	if (p->scratch >= 0)
+		regs->regs[p->scratch] = x->saved;
+	if (p->link)
+		regs->regs[30] = x->pc + 4;
+	regs->pc = next;
+	xol_free(x);
+}
+
+/* 取出当前线程在 pc 处、状态为 state 的提示记录并删除它 */
+static bool take_hint(unsigned long pc, enum xol_state state,
+		      struct pt_regs *regs)
+{
+	struct xol *x, *n;
+	bool found = false;
+
+	list_for_each_entry_safe(x, n, &sh_xols, node) {
+		if (x->task != current || x->state != state || x->pc != pc)
+			continue;
+		/* 现在处于信号处理函数中，记录属于外层被打断的代码 */
+		if (x->sp > regs->sp)
+			continue;
+		if (x->sp == regs->sp)
+			found = true;		/* 否则是 longjmp 留下的 */
+		xol_free(x);
+	}
+	return found;
+}
+
+static struct xol *xol_new(enum xol_state state, struct pt_regs *regs, gfp_t gfp)
+{
+	struct xol *x = kzalloc(sizeof(*x), gfp);
+
+	if (!x)
+		return NULL;
+	get_task_struct(current);
+	x->task = current;
+	x->state = state;
+	x->pc = regs->pc;
+	x->sp = regs->sp;
+	return x;
 }
 
 /* mem.c 读内存用：该页装有影子页时返回原页(带引用) */
@@ -282,18 +430,30 @@ static int mn_start(struct mmu_notifier *mn, const struct mmu_notifier_range *r)
 	spin_lock(&sh_lock);
 	sm->invalidating++;
 	list_for_each_entry(sp, &sm->pages, node)
-		if (sp->va < r->end && sp->va + PAGE_SIZE > r->start)
+		if (sp->va < r->end && sp->va + PAGE_SIZE > r->start) {
 			disarm(sp);
+			sm->rearm = true;
+		}
 	spin_unlock(&sh_lock);
 	return 0;
 }
+
+static void defer_rearm(void);
 
 static void mn_end(struct mmu_notifier *mn, const struct mmu_notifier_range *r)
 {
 	struct shadow_mm *sm = container_of(mn, struct shadow_mm, mn);
 
 	spin_lock(&sh_lock);
-	sm->invalidating--;
+	/*
+	 * 目标自己 fork/mprotect 造成的：让该线程在返回用户态之前重装，改写完
+	 * 代码立刻执行也不会漏。别的来源(如内存回收)等 shadow_sync()。
+	 */
+	if (!--sm->invalidating && sm->rearm && !sm->released &&
+	    current->mm == sm->mm) {
+		sm->rearm = false;
+		defer_rearm();
+	}
 	spin_unlock(&sh_lock);
 }
 
@@ -315,7 +475,7 @@ static const struct mmu_notifier_ops sh_mn_ops = {
 	.release = mn_release,
 };
 
-/* ---- 命中与单步，目标线程的可睡眠上下文 ---- */
+/* ---- 命中与越过断点，目标线程的可睡眠上下文 ---- */
 
 static void shadow_bp_free(struct kref *ref)
 {
@@ -325,29 +485,54 @@ static void shadow_bp_free(struct kref *ref)
 	kfree(b);
 }
 
-/* 单步执行一条原始指令，期间页面切到 ORIG */
-static void step_begin(unsigned long pc)
-{
-	struct stepper *st = kzalloc(sizeof(*st), GFP_KERNEL);
-	struct shadow_page *sp;
+static int arm(struct shadow_page *sp, bool faultin);
 
-	if (!st)
-		return;		/* 直接返回用户态会再次陷入并重试 */
-	spin_lock(&sh_lock);
-	sp = find_page_in(find_mm(current->mm), pc);
-	if (!sp || !sp->shadow || find_stepper(current)) {
-		spin_unlock(&sh_lock);
-		kfree(st);
+/* 让线程去槽位里执行 pc 处的指令。失败时直接返回用户态会再次陷入并重试 */
+static void xol_enter(struct pt_regs *regs, struct insn_plan *plan)
+{
+	struct xol *x = xol_new(XOL_IN_SLOT, regs, GFP_KERNEL);
+	struct shadow_mm *sm;
+	bool rearm;
+
+	if (!x)
 		return;
+	x->plan = *plan;
+
+	spin_lock(&sh_lock);
+	sm = find_mm(current->mm);
+	rearm = sm && !sm->xol->shadow;
+	if (sm && sm->xol->shadow) {
+		x->slot = slot_get(sm, plan->insn, false);
+		if (x->slot >= 0) {
+			sm->slots[x->slot].users++;
+			x->sm = sm;
+			list_add(&x->node, &sh_xols);
+			if (plan->scratch >= 0) {
+				x->saved = regs->regs[plan->scratch];
+				if (plan->is_literal)
+					regs->regs[plan->scratch] =
+						regs->pc + plan->literal;
+			}
+			regs->pc = slot_va(sm, x->slot);
+			regs->pstate &= ~PSR_BTYPE_MASK;
+			x = NULL;
+		}
 	}
-	get_task_struct(current);
-	st->task = current;
-	st->sp = sp;
-	list_add(&st->node, &sh_steppers);
-	sp->steppers++;
-	set_view(sp, VIEW_ORIG);
-	sym_step_enable(current);
 	spin_unlock(&sh_lock);
+	if (!x)
+		return;
+	put_task_struct(x->task);
+	kfree(x);
+
+	/* 槽位页被内核操作临时卸下了，重装后再来 */
+	if (rearm && !sym_mutex_lock_killable(&sh_mutex)) {
+		spin_lock(&sh_lock);
+		sm = find_mm(current->mm);
+		spin_unlock(&sh_lock);
+		if (sm && !READ_ONCE(sm->xol->shadow))
+			arm(sm->xol, true);
+		mutex_unlock(&sh_mutex);
+	}
 }
 
 /* 取 pc 处的原始指令；影子页已卸下时返回 false */
@@ -360,8 +545,7 @@ static bool orig_insn(unsigned long pc, u32 *insn)
 	sp = find_page_in(find_mm(current->mm), pc);
 	armed = sp && sp->shadow;
 	if (armed)
-		*insn = le32_to_cpu(*(__le32 *)(page_address(sp->orig) +
-						offset_in_page(pc)));
+		*insn = page_insn(sp->orig, pc);
 	spin_unlock(&sh_lock);
 	return armed;
 }
@@ -392,26 +576,119 @@ static void report_hits(unsigned long pc, struct pt_regs *regs)
 	}
 }
 
+static void step_over(struct pt_regs *regs, u32 insn, struct deferred *d)
+{
+	struct insn_plan plan;
+	struct xol *x;
+
+	switch (insn_plan(insn, &plan)) {
+	case INSN_BRK:
+		/* 回去再撞一次，那次交给内核，目标收到它应得的 SIGTRAP */
+		x = xol_new(XOL_PASS_BRK, regs, GFP_KERNEL);
+		if (!x)
+			return;
+		spin_lock(&sh_lock);
+		list_add(&x->node, &sh_xols);
+		spin_unlock(&sh_lock);
+		return;
+	case INSN_EMULATE:
+		insn_emulate(regs, insn);
+		return;
+	case INSN_XOL:
+		if (insn_emulate(regs, insn))
+			return;
+		if (!d->in_signal) {
+			xol_enter(regs, &plan);
+			return;
+		}
+		/*
+		 * 正处于 get_signal() 内部，随后可能建立信号帧，此时进槽位会让
+		 * 目标看到槽位地址。留在原处，信号处理完会再次命中，不再上报。
+		 */
+		if (!d->hit)
+			return;
+		x = xol_new(XOL_REWOUND, regs, GFP_KERNEL);
+		if (!x)
+			return;
+		spin_lock(&sh_lock);
+		list_add(&x->node, &sh_xols);
+		spin_unlock(&sh_lock);
+		return;
+	case INSN_REJECT:	/* arm() 不会在这种指令上放 BRK */
+		return;
+	}
+}
+
 static void deferred_fn(struct callback_head *work)
 {
 	struct deferred *d = container_of(work, struct deferred, work);
 	struct pt_regs *regs = task_pt_regs(current);
+	bool quiet;
 	u32 insn;
+
+	spin_lock(&sh_lock);
+	list_del(&d->node);
+	spin_unlock(&sh_lock);
 
 	/* pc 变了说明中途进了信号处理函数，回来后会重新触发 */
 	if (regs->pc == d->pc) {
-		if (d->hit)
-			report_hits(d->pc, regs);
+		if (d->hit) {
+			spin_lock(&sh_lock);
+			quiet = take_hint(d->pc, XOL_REWOUND, regs);
+			spin_unlock(&sh_lock);
+			if (!quiet)
+				report_hits(d->pc, regs);
+		}
 		/* 停住期间 pc 可能被 ptrace 改过；影子页卸下了就直接继续 */
 		if (regs->pc == d->pc && !fatal_signal_pending(current) &&
-		    orig_insn(d->pc, &insn) && !insn_emulate(regs, insn))
-			step_begin(d->pc);
+		    orig_insn(d->pc, &insn))
+			step_over(regs, insn, d);
 	}
 	kfree(d);
 	bp_work_end();
 }
 
-/* 原子上下文。失败时什么都不做，目标返回后会再次陷入并重试 */
+/* 重装一个进程的全部页，持有 sh_mutex。页不在内存或已不可执行就跳过 */
+static void rearm_mm(struct shadow_mm *sm)
+{
+	struct shadow_page *sp;
+
+	list_for_each_entry(sp, &sm->pages, node)
+		if (!READ_ONCE(sp->shadow))
+			arm(sp, false);
+}
+
+static void rearm_fn(struct callback_head *work)
+{
+	struct shadow_mm *sm;
+
+	if (!sym_mutex_lock_killable(&sh_mutex)) {
+		spin_lock(&sh_lock);
+		sm = find_mm(current->mm);
+		spin_unlock(&sh_lock);
+		if (sm)
+			rearm_mm(sm);
+		mutex_unlock(&sh_mutex);
+	}
+	kfree(work);
+	bp_work_end();
+}
+
+static void defer_rearm(void)
+{
+	struct callback_head *work = kzalloc(sizeof(*work), GFP_ATOMIC);
+
+	if (!work)
+		return;
+	init_task_work(work, rearm_fn);
+	bp_work_begin();
+	if (sym_task_work_add(current, work)) {
+		kfree(work);
+		bp_work_end();
+	}
+}
+
+/* 原子上下文，持有 sh_lock。失败时什么都不做，目标返回后会再次陷入并重试 */
 static void defer(unsigned long pc, bool hit)
 {
 	struct deferred *d = kzalloc(sizeof(*d), GFP_ATOMIC);
@@ -421,8 +698,11 @@ static void defer(unsigned long pc, bool hit)
 	init_task_work(&d->work, deferred_fn);
 	d->pc = pc;
 	d->hit = hit;
+	d->task = current;
+	list_add(&d->node, &sh_deferred);
 	bp_work_begin();
 	if (sym_task_work_add(current, &d->work)) {
+		list_del(&d->node);
 		kfree(d);
 		bp_work_end();
 	}
@@ -456,14 +736,12 @@ static bool handle_fault(struct mm_struct *mm, unsigned long addr,
 		goto out;
 	}
 	handled = true;
-	if (sp->view == VIEW_ORIG)
-		goto out;		/* 视图刚切换过，重试即可 */
 	if (flags & FAULT_FLAG_INSTRUCTION) {
 		set_view(sp, VIEW_EXEC);
 	} else if (sp->view == VIEW_EXEC) {
 		/*
-		 * 代码读自己所在的页(字面量池、跳转表)时，EXEC 和 DATA 都无法
-		 * 让这条指令执行完，只能单步。
+		 * 代码读自己所在的页(字面量池、跳转表)时，两种视图都无法让这条
+		 * 指令执行完，要挪走执行。
 		 */
 		if ((flags & FAULT_FLAG_USER) && mm == current->mm &&
 		    (uregs->pc & PAGE_MASK) == sp->va)
@@ -495,39 +773,40 @@ static int on_spec_fault(struct kprobe *kp, struct pt_regs *regs)
 	return skip_function(regs, 0);
 }
 
-/* 返回 true 表示这个 BRK 是我们放的 */
-static bool handle_brk(unsigned long pc)
+/* 返回 true 表示这个 BRK 是我们放的，且已处理 */
+static bool handle_brk(struct pt_regs *regs)
 {
+	unsigned long pc = regs->pc;
 	struct shadow_page *sp;
 	struct shadow_bp *b;
-	bool armed, ours = false;
+	bool ours = false;
+	struct xol *x;
 	u32 insn;
 
 	spin_lock(&sh_lock);
-	sp = find_page_in(find_mm(current->mm), pc);
-	armed = sp && sp->shadow;
-	if (armed) {
-		struct stepper *st = find_stepper(current);
+	x = xol_at(pc);
+	if (x && (pc & 4)) {
+		xol_finish(x, regs);
+		ours = true;
+		goto out;
+	}
+	if (take_hint(pc, XOL_PASS_BRK, regs))
+		goto out;
 
-		insn = le32_to_cpu(*(__le32 *)(page_address(sp->orig) +
-					       offset_in_page(pc)));
-		/* 单步中的线程执行的是原页，遇到的是目标自己的 BRK */
-		if (st && st->sp == sp)
-			goto out;
+	sp = find_page_in(find_mm(current->mm), pc);
+	if (sp && sp->shadow) {
+		insn = page_insn(sp->orig, pc);
+		ours = page_insn(sp->shadow, pc) == SHADOW_BRK;
 	} else if (sym_copy_user_nofault(&insn, (void __user *)pc, 4)) {
 		goto out;
 	}
-
 	/* 当前内容不是 BRK，说明陷入时执行的是副本，哪怕断点刚被移除 */
-	ours = !IS_BRK(insn);
-	if (sp) {
-		list_for_each_entry(b, &sp->bps, node) {
-			if (b->info.addr != pc)
-				continue;
-			if (armed)
-				ours = true;
-			if (ours)
-				defer(pc, true);
+	ours |= !IS_BRK(insn);
+	if (!ours || !sp)
+		goto out;
+	list_for_each_entry(b, &sp->bps, node) {
+		if (b->info.addr == pc) {
+			defer(pc, true);
 			break;
 		}
 	}
@@ -536,112 +815,172 @@ out:
 	return ours;
 }
 
-static bool handle_step(void)
+/* 投递信号前，把停在槽位里的线程改回原处，免得目标在信号帧里看到槽位地址 */
+static int on_get_signal(struct kprobe *kp, struct pt_regs *kregs)
 {
-	struct stepper *st;
+	struct pt_regs *regs = task_pt_regs(current);
+	struct deferred *d;
+	struct xol *x;
 
+	if (!current->mm)
+		return 0;
 	spin_lock(&sh_lock);
-	st = find_stepper(current);
-	if (st) {
-		sym_step_disable(current);
-		stepper_free(st);
+	list_for_each_entry(d, &sh_deferred, node)
+		if (d->task == current)
+			d->in_signal = true;
+	x = xol_at(regs->pc);
+	if (x && (regs->pc & 4)) {
+		xol_finish(x, regs);
+	} else if (x) {
+		if (x->plan.scratch >= 0)
+			regs->regs[x->plan.scratch] = x->saved;
+		regs->pc = x->pc;
+		x->sm->slots[x->slot].users--;
+		x->state = XOL_REWOUND;
 	}
 	spin_unlock(&sh_lock);
-	return st;
+	return 0;
 }
 
-/* arm64_force_sig_fault(signo, code, far, str) */
+/* arm64_force_sig_fault(signo, code, far, str)，仅用于 6.17 以上 */
 static int on_sig_fault(struct kprobe *kp, struct pt_regs *regs)
 {
 	struct pt_regs *uregs = task_pt_regs(current);
-	bool ours = false;
 
-	if ((int)regs->regs[0] != SIGTRAP || !current->mm || !user_mode(uregs))
+	if ((int)regs->regs[0] != SIGTRAP || (int)regs->regs[1] != TRAP_BRKPT ||
+	    !current->mm || !user_mode(uregs) || !handle_brk(uregs))
 		return 0;
-	if ((int)regs->regs[1] == TRAP_BRKPT)
-		ours = handle_brk(uregs->pc);
-	else if ((int)regs->regs[1] == TRAP_TRACE)
-		ours = handle_step();
-	return ours ? skip_function(regs, 0) : 0;
+	return skip_function(regs, 0);
 }
 
-static struct kprobe kp_fault, kp_spec, kp_sig;
-
-static int hooks_install(void)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+/* esr 的类型各分支不一(android14-5.15 有回移)，而 CFI 要求类型严格一致 */
+static int __maybe_unused on_break_int(struct pt_regs *regs, unsigned int esr)
 {
-	bool spec = sym_exists("__handle_speculative_fault");
+	return handle_brk(regs) ? DBG_HOOK_HANDLED : DBG_HOOK_ERROR;
+}
+
+static int __maybe_unused on_break_long(struct pt_regs *regs, unsigned long esr)
+{
+	return handle_brk(regs) ? DBG_HOOK_HANDLED : DBG_HOOK_ERROR;
+}
+
+static struct break_hook sh_hook = {
+	.fn = __builtin_choose_expr(__builtin_types_compatible_p(
+			typeof(((struct break_hook *)0)->fn),
+			int (*)(struct pt_regs *, unsigned long)),
+			on_break_long, on_break_int),
+	.imm = BRK_IMM,
+};
+#else
+static struct break_hook sh_hook;
+#endif
+
+/*
+ * __get_user_pages(mm, start, nr_pages, ...)
+ *
+ * /proc/pid/mem、process_vm_readv、ptrace 直接按页表取物理页，不看读权限，会拿到
+ * 副本。先切到 DATA 视图，让它们取到原页。
+ */
+static int on_gup(struct kprobe *kp, struct pt_regs *regs)
+{
+	unsigned long start = untagged_addr(regs->regs[1]) & PAGE_MASK;
+	unsigned long nr = regs->regs[2];
+	struct shadow_page *sp;
+	struct shadow_mm *sm;
+
+	spin_lock(&sh_lock);
+	sm = find_mm((void *)regs->regs[0]);
+	if (sm)
+		list_for_each_entry(sp, &sm->pages, node)
+			if (sp->va >= start && (sp->va - start) >> PAGE_SHIFT < nr)
+				set_view(sp, VIEW_DATA);
+	spin_unlock(&sh_lock);
+	return 0;
+}
+
+/* 依次为：BRK、信号、GUP、缺页、推测缺页(仅 5.10 GKI) */
+static struct kprobe sh_kps[5];
+
+static int hook_one(int i, const char *symbol, kprobe_pre_handler_t fn)
+{
 	int ret;
 
 	/* 注销过的 kprobe 带有残留状态，每次重新初始化 */
-	memset(&kp_fault, 0, sizeof(kp_fault));
-	memset(&kp_spec, 0, sizeof(kp_spec));
-	memset(&kp_sig, 0, sizeof(kp_sig));
-	/* 5.15 GKI 中 handle_mm_fault 是内联包装 */
-	kp_fault.symbol_name = sym_exists("do_handle_mm_fault") ?
-			       "do_handle_mm_fault" : "handle_mm_fault";
-	kp_fault.pre_handler = on_mm_fault;
-	kp_spec.symbol_name = "__handle_speculative_fault";
-	kp_spec.pre_handler = on_spec_fault;
-	kp_sig.symbol_name = "arm64_force_sig_fault";
-	kp_sig.pre_handler = on_sig_fault;
-
-	ret = register_kprobe(&kp_sig);
-	if (ret)
-		goto err;
-	ret = register_kprobe(&kp_fault);
-	if (ret)
-		goto err_sig;
-	if (spec) {
-		ret = register_kprobe(&kp_spec);
-		if (ret)
-			goto err_fault;
+	memset(&sh_kps[i], 0, sizeof(sh_kps[i]));
+	sh_kps[i].symbol_name = symbol;
+	sh_kps[i].pre_handler = fn;
+	ret = sym_register_kprobe(&sh_kps[i]);
+	if (ret) {
+		sh_kps[i].addr = NULL;
+		pr_err("shadow hooks failed on %s: %d\n", symbol, ret);
 	}
-	return 0;
+	return ret;
+}
 
-err_fault:
-	unregister_kprobe(&kp_fault);
-err_sig:
-	unregister_kprobe(&kp_sig);
-err:
-	pr_err("shadow hooks failed: %d\n", ret);
+static void unhook_all(void)
+{
+	int i;
+
+	for (i = ARRAY_SIZE(sh_kps) - 1; i >= 0; i--) {
+		if (sh_kps[i].addr)
+			sym_unregister_kprobe(&sh_kps[i]);
+		sh_kps[i].addr = NULL;
+	}
+	if (sym_has_break_hook())
+		sym_break_hook(&sh_hook, false);
+}
+
+static int hooks_install(void)
+{
+	int ret = 0;
+
+	if (sym_has_break_hook())
+		sym_break_hook(&sh_hook, true);
+	else
+		ret = hook_one(0, "arm64_force_sig_fault", on_sig_fault);
+	if (!ret)
+		ret = hook_one(1, "get_signal", on_get_signal);
+	if (!ret)
+		ret = hook_one(2, "__get_user_pages", on_gup);
+	/* 5.15 GKI 中 handle_mm_fault 是内联包装 */
+	if (!ret)
+		ret = hook_one(3, sym_exists("do_handle_mm_fault") ?
+			       "do_handle_mm_fault" : "handle_mm_fault",
+			       on_mm_fault);
+	if (!ret && sym_exists("__handle_speculative_fault"))
+		ret = hook_one(4, "__handle_speculative_fault", on_spec_fault);
+	if (ret)
+		unhook_all();
 	return ret;
 }
 
 /* 所有影子页都已卸下后调用 */
 static void hooks_remove(void)
 {
-	struct stepper *st, *n;
+	struct xol *x, *n;
 
-	/* 还在单步的线程：清掉标志，已经上路的给时间陷入并被截获 */
-	spin_lock(&sh_lock);
-	list_for_each_entry(st, &sh_steppers, node)
-		sym_step_disable(st->task);
-	spin_unlock(&sh_lock);
-	msleep(20);
 	sym_sync_tasks();	/* 已陷入 BRK 但还没走到挂接点的线程 */
-
+	unhook_all();
 	spin_lock(&sh_lock);
-	list_for_each_entry_safe(st, n, &sh_steppers, node)
-		stepper_free(st);
+	list_for_each_entry_safe(x, n, &sh_xols, node)
+		xol_free(x);
 	spin_unlock(&sh_lock);
-
-	if (kp_spec.addr)
-		unregister_kprobe(&kp_spec);
-	unregister_kprobe(&kp_fault);
-	unregister_kprobe(&kp_sig);
 }
 
 /* ---- 安装，持有 sh_mutex ---- */
 
 static int arm(struct shadow_page *sp, bool faultin)
 {
-	struct mm_struct *mm = sp->sm->mm;
+	struct shadow_mm *sm = sp->sm;
+	struct mm_struct *mm = sm->mm;
 	struct vm_area_struct *vma;
 	struct page *shadow;
 	struct shadow_bp *b;
 	spinlock_t *ptl;
 	pte_t *ptep, pte;
-	int ret;
+	struct insn_plan plan;
+	int i, ret;
 
 	if (!mmget_not_zero(mm))
 		return -ESRCH;
@@ -655,7 +994,7 @@ static int arm(struct shadow_page *sp, bool faultin)
 		goto out_mm;
 	}
 
-	if (mmap_read_lock_killable(mm)) {
+	if (sym_mmap_read_lock_killable(mm)) {
 		ret = -EINTR;
 		goto out_page;
 	}
@@ -688,11 +1027,17 @@ static int arm(struct shadow_page *sp, bool faultin)
 	sp->orig_pte = __pte(pte_val(pte_mkyoung(pte)) & ~PTE_CONT);
 	memcpy(page_address(shadow), page_address(sp->orig), PAGE_SIZE);
 	list_for_each_entry(b, &sp->bps, node)
-		*(__le32 *)(page_address(shadow) + offset_in_page(b->info.addr)) =
-			cpu_to_le32(SHADOW_BRK);
+		if (insn_plan(page_insn(sp->orig, b->info.addr), &plan) != INSN_REJECT)
+			*(__le32 *)(page_address(shadow) +
+				    offset_in_page(b->info.addr)) =
+				cpu_to_le32(SHADOW_BRK);
+	if (sp == sm->xol)
+		for (i = 0; i < sm->nslots; i++)
+			if (sm->slots[i].insn)
+				slot_write(sm, shadow, i);
 	sp->shadow = shadow;
 	shadow = NULL;
-	sp->view = sp->steppers ? VIEW_ORIG : VIEW_EXEC;
+	sp->view = VIEW_EXEC;
 	/* 副本是新分配的页，首次映射时会同步 I-cache */
 	pte_replace(mm, sp->va, ptep, view_pte(sp, sp->view));
 	ret = 0;
@@ -708,6 +1053,103 @@ out_page:
 out_mm:
 	mmput(mm);
 	return ret;
+}
+
+static struct shadow_page *new_page(struct shadow_mm *sm, unsigned long va)
+{
+	struct shadow_page *sp = kzalloc(sizeof(*sp), GFP_KERNEL);
+
+	if (!sp)
+		return NULL;
+	INIT_LIST_HEAD(&sp->bps);
+	sp->sm = sm;
+	sp->va = va & PAGE_MASK;
+	spin_lock(&sh_lock);
+	list_add(&sp->node, &sm->pages);
+	spin_unlock(&sh_lock);
+	return sp;
+}
+
+static void free_page_obj(struct shadow_page *sp)
+{
+	spin_lock(&sh_lock);
+	disarm(sp);
+	list_del(&sp->node);
+	spin_unlock(&sh_lock);
+	kfree(sp);
+}
+
+/* 在 vDSO 最后一个代码页的尾部空白里划出槽位 */
+static int xol_setup(struct shadow_mm *sm)
+{
+	unsigned long va = (unsigned long)sm->mm->context.vdso;
+	struct vm_area_struct *vma;
+	int ret, tries = 20;
+	u8 *p, *end;
+
+	if (!va)
+		return -EOPNOTSUPP;
+	if (!mmget_not_zero(sm->mm))
+		return -ESRCH;
+	mmap_read_lock(sm->mm);
+	vma = find_vma(sm->mm, va);
+	va = vma && vma->vm_start <= va && (vma->vm_flags & VM_EXEC) ?
+	     vma->vm_end - PAGE_SIZE : 0;
+	mmap_read_unlock(sm->mm);
+	mmput(sm->mm);
+	if (!va)
+		return -EOPNOTSUPP;
+
+	sm->xol = new_page(sm, va);
+	if (!sm->xol)
+		return -ENOMEM;
+	while ((ret = arm(sm->xol, true)) == -EAGAIN && --tries)
+		msleep(5);
+	if (ret)
+		return ret;
+
+	spin_lock(&sh_lock);
+	if (!sm->xol->shadow) {
+		spin_unlock(&sh_lock);
+		return -EAGAIN;
+	}
+	p = page_address(sm->xol->orig);
+	for (end = p + PAGE_SIZE; end > p && !end[-1]; end--)
+		;
+	sm->slot_off = ALIGN(end - p, SLOT_SIZE);
+	sm->nslots = min_t(int, (PAGE_SIZE - sm->slot_off) / SLOT_SIZE, MAX_SLOTS);
+	spin_unlock(&sh_lock);
+	return sm->nslots > SPARE_SLOTS ? 0 : -EOPNOTSUPP;
+}
+
+static void put_shadow_mm(struct shadow_mm *sm)
+{
+	struct xol *x, *n;
+	int i, busy, tries = 200;
+
+	/* 还有线程在槽位里，等它们走完那一条指令 */
+	do {
+		busy = 0;
+		spin_lock(&sh_lock);
+		list_for_each_entry_safe(x, n, &sh_xols, node)
+			if (READ_ONCE(x->task->exit_state))
+				xol_free(x);
+		if (!sm->released)
+			for (i = 0; i < sm->nslots; i++)
+				busy += sm->slots[i].users;
+		spin_unlock(&sh_lock);
+	} while (busy && --tries && (msleep(5), true));
+
+	spin_lock(&sh_lock);
+	list_for_each_entry(x, &sh_xols, node)
+		if (x->sm == sm)
+			x->sm = NULL;
+	list_del(&sm->node);
+	spin_unlock(&sh_lock);
+	if (sm->xol)
+		free_page_obj(sm->xol);
+	sym_mn_unregister(&sm->mn, sm->mm);
+	kfree(sm);
 }
 
 static struct shadow_mm *get_shadow_mm(struct mm_struct *mm)
@@ -737,57 +1179,79 @@ static struct shadow_mm *get_shadow_mm(struct mm_struct *mm)
 		kfree(sm);
 		return ERR_PTR(ret);
 	}
+	/* 先加入链表：槽位页一旦装上，缺页处理就要能找到它 */
 	spin_lock(&sh_lock);
 	list_add(&sm->node, &sh_mms);
 	spin_unlock(&sh_lock);
+	ret = xol_setup(sm);
+	if (ret) {
+		put_shadow_mm(sm);
+		return ERR_PTR(ret);
+	}
 	return sm;
 }
 
-/* 页上已无断点时删除页对象，进程已无页对象时注销 notifier */
-static void put_shadow_page(struct shadow_page *sp)
+/* 没有断点的页和进程不再保留 */
+static void put_if_unused(struct shadow_mm *sm, struct shadow_page *sp)
 {
-	struct shadow_mm *sm = sp->sm;
-	struct stepper *st;
-	bool last;
-
-	spin_lock(&sh_lock);
-	disarm(sp);
-	list_for_each_entry(st, &sh_steppers, node)
-		if (st->sp == sp)
-			st->sp = NULL;
-	list_del(&sp->node);
-	last = list_empty(&sm->pages);
-	if (last)
-		list_del(&sm->node);
-	spin_unlock(&sh_lock);
-	kfree(sp);
-	if (last) {
-		sym_mn_unregister(&sm->mn, sm->mm);
-		kfree(sm);
-	}
+	if (sp && sp != sm->xol && list_empty(&sp->bps))
+		free_page_obj(sp);
+	if (list_is_singular(&sm->pages) && list_empty(&sm->xol->bps))
+		put_shadow_mm(sm);
 }
 
 static void remove_bp(struct shadow_bp *b)
 {
 	struct shadow_page *sp = b->sp;
-	bool empty;
+	struct shadow_mm *sm = sp->sm;
 
 	spin_lock(&sh_lock);
 	list_del(&b->node);
-	empty = list_empty(&sp->bps);
+	if (b->slot >= 0)
+		sm->slots[b->slot].pins--;
 	spin_unlock(&sh_lock);
-	if (empty)
-		put_shadow_page(sp);
-	else if (arm(sp, false)) {
-		/* 换不了新副本就先卸下，免得已删除的 BRK 继续生效 */
+
+	/* 槽位页即使没有断点也要留着；其他页换一份不含该 BRK 的副本 */
+	if ((sp == sm->xol || !list_empty(&sp->bps)) && arm(sp, false)) {
+		/* 换不了就先卸下，免得已删除的 BRK 继续生效 */
 		spin_lock(&sh_lock);
 		disarm(sp);
 		spin_unlock(&sh_lock);
 	}
+	put_if_unused(sm, sp);
 	WRITE_ONCE(b->dead, true);
 	wake_up_all(&b->s->stopq);
 	kref_put(&b->ref, shadow_bp_free);
 	sh_nr_bps--;
+}
+
+/* 断点已装上后，检查指令并预留槽位 */
+static int reserve_slot(struct shadow_bp *b)
+{
+	struct shadow_page *sp = b->sp;
+	struct insn_plan plan;
+	int ret = 0;
+
+	spin_lock(&sh_lock);
+	if (!sp->shadow) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	switch (insn_plan(page_insn(sp->orig, b->info.addr), &plan)) {
+	case INSN_REJECT:
+		ret = -EOPNOTSUPP;
+		break;
+	case INSN_XOL:
+		b->slot = slot_get(sp->sm, plan.insn, true);
+		if (b->slot < 0)
+			ret = -ENOSPC;
+		break;
+	default:
+		break;
+	}
+out:
+	spin_unlock(&sh_lock);
+	return ret;
 }
 
 /* 调用者持有 session.lock，并保证 mm 结构有效(mmgrab) */
@@ -803,39 +1267,27 @@ int shadow_add(struct session *s, struct ctfdbg_bp *a, struct mm_struct *mm)
 		return -ENOMEM;
 	kref_init(&b->ref);
 	b->info = *a;
+	b->slot = -1;
 
 	mutex_lock(&sh_mutex);
 	if (!sh_hooked) {
 		ret = hooks_install();
 		if (ret)
-			goto err_unlock;
+			goto err;
 		sh_hooked = true;
 	}
 	sm = get_shadow_mm(mm);
 	if (IS_ERR(sm)) {
 		ret = PTR_ERR(sm);
-		goto err_unlock;
+		goto err;
 	}
 	sp = find_page_in(sm, a->addr);
+	if (!sp)
+		sp = new_page(sm, a->addr);
 	if (!sp) {
-		sp = kzalloc(sizeof(*sp), GFP_KERNEL);
-		if (!sp) {
-			ret = -ENOMEM;
-			if (list_empty(&sm->pages)) {
-				spin_lock(&sh_lock);
-				list_del(&sm->node);
-				spin_unlock(&sh_lock);
-				sym_mn_unregister(&sm->mn, sm->mm);
-				kfree(sm);
-			}
-			goto err_unlock;
-		}
-		INIT_LIST_HEAD(&sp->bps);
-		sp->sm = sm;
-		sp->va = a->addr & PAGE_MASK;
-		spin_lock(&sh_lock);
-		list_add(&sp->node, &sm->pages);
-		spin_unlock(&sh_lock);
+		put_if_unused(sm, NULL);
+		ret = -ENOMEM;
+		goto err;
 	}
 
 	kref_get(&s->ref);
@@ -847,14 +1299,17 @@ int shadow_add(struct session *s, struct ctfdbg_bp *a, struct mm_struct *mm)
 	spin_unlock(&sh_lock);
 	sh_nr_bps++;
 
-	while ((ret = arm(sp, true)) == -EAGAIN && --tries)
-		msleep(5);
+	do {
+		ret = arm(sp, true);
+		if (!ret)
+			ret = reserve_slot(b);
+	} while (ret == -EAGAIN && --tries && (msleep(5), true));
 	if (ret)
 		remove_bp(b);
 	mutex_unlock(&sh_mutex);
 	return ret;
 
-err_unlock:
+err:
 	mutex_unlock(&sh_mutex);
 	kfree(b);
 	return ret;
@@ -902,24 +1357,23 @@ void shadow_release(void)
 	mutex_unlock(&sh_mutex);
 }
 
-/* 重装被内核操作打断的影子页，清理单步途中死掉的线程 */
+/* 重装被内核操作打断的影子页，清理越过断点途中死掉的线程 */
 void shadow_sync(struct session *s)
 {
-	struct stepper *st, *n;
 	struct shadow_bp *b;
+	struct xol *x, *n;
 	u64 last = 0;
 
 	mutex_lock(&sh_mutex);
 	spin_lock(&sh_lock);
-	list_for_each_entry_safe(st, n, &sh_steppers, node)
-		if (READ_ONCE(st->task->exit_state))
-			stepper_free(st);
+	list_for_each_entry_safe(x, n, &sh_xols, node)
+		if (READ_ONCE(x->task->exit_state))
+			xol_free(x);
 	spin_unlock(&sh_lock);
 
 	while ((b = next_bp(s, 0, last))) {
 		last = b->serial;
-		if (!READ_ONCE(b->sp->shadow))
-			arm(b->sp, false);	/* 页不在内存就等下次 */
+		rearm_mm(b->sp->sm);
 	}
 	mutex_unlock(&sh_mutex);
 }

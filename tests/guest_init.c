@@ -78,7 +78,15 @@ asm(".text\n.arch armv8.3-a\n.global branches\n.type branches,%function\n.balign
 "	paciza x2\n"
 "	braaz x2\n"
 "	brk #1\n"
-"12:	mov x3, #0x7fffffffffffffff\n"
+"12:	mov x4, #77\n"
+"	adr x2, 14f\n"
+"	pacib x2, x4\n"
+"	blrab x2, x4\n"
+"	adr x2, 15f\n"
+"	pacia x2, x4\n"
+"	braa x2, x4\n"
+"	brk #1\n"
+"15:	mov x3, #0x7fffffffffffffff\n"
 	/* 每个条件码配两种标志来源，后一种能产生溢出和进位 */
 ".irp cc, eq,ne,hs,lo,mi,pl,vs,vc,hi,ls,ge,lt,gt,le\n"
 "	cmp x0, #3\n"
@@ -99,6 +107,9 @@ asm(".text\n.arch armv8.3-a\n.global branches\n.type branches,%function\n.balign
 "11:	paciasp\n"
 "	add x1, x1, #3\n"
 "	retaa\n"
+"14:	pacibsp\n"
+"	add x1, x1, #5\n"
+"	retab\n"
 "10:	mov x0, x1\n"
 "	ldp x29, x30, [sp], #16\n"
 "	ret\n"
@@ -784,7 +795,7 @@ static void child_hot(void)
 	for (;;) pause();
 }
 
-static void test_hot(int off, const char *what, int exact)
+static void test_hot(int off, const char *what)
 {
 	struct ctfdbg_event e, first = { 0 };
 	pid_t p = spawn(child_hot);
@@ -798,10 +809,73 @@ static void test_hot(int off, const char *what, int exact)
 	sh->go = 1;
 	next_event(&e, 2000);
 	long total = e.seq + e.lost - first.seq - first.lost;	/* 不含最后一次 */
-	CHECK(!exact || total == 8000, "8 线程热点函数，%s：命中 %ld/8000", what, total);
+	CHECK(total == 8000, "8 线程热点函数，%s：命中 %ld/8000", what, total);
 	del_all();
 	reap(p);
 }
+
+/* 信号不断打断；处理函数里看到的 pc 不能落在 vDSO 的槽位里 */
+static uintptr_t vdso_end(void)
+{
+	char l[256];
+	unsigned long a, b, r = 0;
+	FILE *f = fopen("/proc/self/maps", "r");
+
+	while (fgets(l, sizeof(l), f))
+		if (strstr(l, "[vdso]") && sscanf(l, "%lx-%lx", &a, &b) == 2) r = b;
+	fclose(f);
+	return r;
+}
+static uintptr_t vend;
+static void on_alrm(int s, siginfo_t *si, void *uc)
+{
+	uintptr_t pc = ((ucontext_t *)uc)->uc_mcontext.pc;
+
+	(void)s; (void)si;
+	sh->counter++;
+	/* 槽位在 vDSO 尾部，那里读出来应是 0 */
+	if (pc >= vend - 4096 && pc < vend && !*(uint32_t *)pc) sh->result |= 2;
+	if (((fn_t)code)(7) != 1007) sh->result |= 4;	/* 处理函数里也命中 */
+}
+static void child_signal(void)
+{
+	struct sigaction sa = { .sa_sigaction = on_alrm, .sa_flags = SA_SIGINFO };
+	pid_t me = getpid();
+
+	vend = vdso_end();
+	sigaction(SIGUSR1, &sa, 0);
+	wait_go();
+	if (!fork()) {			/* 高频发信号；fork 会使断点被卸下并重装 */
+		while (!sh->done && getppid() == me) { kill(me, SIGUSR1); usleep(100); }
+		_exit(0);
+	}
+	for (int i = 0; i < 5000; i++)
+		if (((fn_t)code)(i) != 1000u + i) sh->result |= 1;
+	signal(SIGUSR1, SIG_IGN);
+	sh->done = 1;
+	wait_go();
+	((fn_t)code)(0);		/* 用来取回最终的丢弃计数 */
+	for (;;) pause();
+}
+
+/* 字面量加载各形式：结果相加，逐条下断比较 */
+uint64_t literals(uint64_t x);
+extern uint32_t literals_end[];
+asm(".text\n.balign 4096\n.global literals\nliterals:\n"
+"	ldr w1, 1f\n	ldr x2, 2f\n	ldrsw x3, 1f\n"
+"	ldr s0, 1f\n	ldr d1, 2f\n	ldr q2, 2f\n	prfm pldl1keep, 1f\n"
+"	ldr x4, 2f\n	ldr w0, 1f\n"
+"	fmov w5, s0\n	fmov x6, d1\n	mov x7, v2.d[1]\n"
+"	adr x8, 1f\n	ldr w8, [x8, #4]\n"
+"	add x0, x0, x1\n	eor x0, x0, x2, lsl #1\n	add x0, x0, x3\n"
+"	eor x0, x0, x4, lsl #3\n	add x0, x0, x5\n	eor x0, x0, x6, lsl #5\n"
+"	add x0, x0, x7\n	add x0, x0, x8\n	ret\n"
+".global literals_end\nliterals_end:\n"
+"	.balign 16\n2:	.quad 0x123456789abcdef1, 0x0fedcba987654321\n1:	.word 0x87654321, 0x1234\n"
+"	.balign 4096\n");
+static void child_lit2(void) { wait_go(); sh->result = literals(0); sh->done = 1; for (;;) pause(); }
+uint64_t do_svc(void);
+asm(".global do_svc\ndo_svc:\n	mov x8, #172\n	svc #0\n	ret\n");
 
 static int drain(void) { struct ctfdbg_event e; int n = 0; while (next_event(&e, 0)) n++; return n; }
 
@@ -820,18 +894,41 @@ static void test_shadow(void)
 	CHECK(!ioctl(fd, CTFDBG_VTOP, &t) &&
 	      rd(CTFDBG_READ_PHYS, 0, t.paddr, got, 16) == 16 &&
 	      !memcmp(want, got, 16), "vtop 得到原始物理页");
+	{
+		char a[64], m1[8192], m2[8192] = "";
+		static char v1[4096], v2[4096];
+		uintptr_t ve = vdso_end();
+		snprintf(a, sizeof(a), "/proc/%d/maps", p);
+		int f2 = open(a, O_RDONLY), f1;
+		int l2 = read(f2, m2, sizeof(m2));
+		close(f2);
+		del_all();
+		f1 = open(a, O_RDONLY);
+		int l1 = read(f1, m1, sizeof(m1));
+		close(f1);
+		memcpy(v1, (void *)(ve - 4096), 4096);
+		add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL);
+		rd(CTFDBG_READ_MEM, p, ve - 4096, v2, 4096);
+		CHECK(l1 == l2 && l1 > 0 && !memcmp(m1, m2, l1) && !memcmp(v1, v2, 4096),
+		      "下断前后 maps 和 vDSO 可读内容不变");
+	}
 	sh->go = 1;
 	r = wait_done(5000);
 	n = drain();
 	CHECK(r && !sh->result && n == 50, "边命中边自校验，代码始终是原样 (n=%d err=%d)", n, (int)sh->result);
-	/* 已知限制：经 /proc/pid/mem 读取走 GUP，如实记录 */
+	/* 不看读权限、直接按页表取页的路径 */
 	char path[64];
 	snprintf(path, sizeof(path), "/proc/%d/mem", p);
 	int m = open(path, O_RDONLY);
-	target_fn(0);
 	r = pread(m, got, 16, (uintptr_t)target_fn);
 	close(m);
-	printf("  /proc/pid/mem 读到%s\n", r == 16 && !memcmp(want, got, 16) ? "原始代码" : "影子页(可被探测)");
+	CHECK(r == 16 && !memcmp(want, got, 16), "/proc/pid/mem 读到原始代码");
+	del_all();
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL);
+	struct iovec lo = { got, 16 }, re = { (void *)target_fn, 16 };
+	memset(got, 0, 16);
+	r = process_vm_readv(p, &lo, 1, &re, 1, 0);
+	CHECK(r == 16 && !memcmp(want, got, 16), "process_vm_readv 读到原始代码");
 	del_all();
 	reap(p);
 
@@ -847,8 +944,53 @@ static void test_shadow(void)
 		reap(p);
 	}
 
-	test_hot(0, "模拟指令", 1);
-	test_hot(1, "单步指令", 0);
+	test_hot(0, "模拟指令");
+	test_hot(1, "XOL 指令");
+
+	uint32_t *ls = (uint32_t *)literals, *le = literals_end;
+	uint64_t lw = literals(0);
+	int lbad = 0;
+	for (uint32_t *pc = ls; pc != le; pc++) {
+		p = spawn(child_lit2);
+		r = add_bp(p, CTFDBG_BP_X, (uintptr_t)pc, 4, 0, NULL);
+		sh->go = 1;
+		int d = wait_done(2000);
+		n = drain();
+		if (r || !d || sh->result != lw || n != 1) {
+			printf("  字面量 +%ld insn=%08x r=%d done=%d n=%d\n", (long)(pc - ls) * 4, *pc, r, d, n);
+			lbad++;
+		}
+		del_all();
+		reap(p);
+	}
+	CHECK(!lbad && le - ls == 23, "字面量加载(含 SIMD)逐条下断 (%ld 条)", (long)(le - ls));
+
+	p = spawn(child_sleep);
+	r = add_bp(p, CTFDBG_BP_X, (uintptr_t)do_svc + 4, 4, 0, NULL);
+	CHECK(r == -EOPNOTSUPP && !add_bp(p, CTFDBG_BP_X, (uintptr_t)do_svc + 8, 4, 0, NULL),
+	      "svc 上拒绝下断，相邻指令可以");
+	del_all();
+	reap(p);
+
+	for (int k = 0; k < 2; k++) {
+		p = spawn(child_signal);
+		add_bp(p, CTFDBG_BP_X, (uintptr_t)(code + k), 4, 0, NULL);
+		sh->go = 1;
+		long got = 0;
+		struct ctfdbg_event e = { 0 };
+		uint64_t s0 = 0;
+		for (int i = 0; i < 8000 && !sh->done; i++)
+			while (next_event(&e, 1)) { if (!s0) s0 = e.seq + e.lost; got++; }
+		while (next_event(&e, 10)) got++;
+		sh->go = 1;
+		next_event(&e, 2000);
+		long total = got ? e.seq + e.lost - s0 : 0;
+		long want = 5000 + sh->counter;		/* 处理函数里每次也命中一次 */
+		CHECK(sh->done && !sh->result && sh->counter > 20 && total == want,
+		      "信号打断 %d 次，断点在+%d：命中 %ld/%ld err=%d", (int)sh->counter, k * 4, total, want, (int)sh->result);
+		del_all();
+		reap(p);
+	}
 
 	p = spawn(child_mixed);
 	usleep(20000);
@@ -870,14 +1012,13 @@ static void test_shadow(void)
 	add_bp(p, CTFDBG_BP_X, (uintptr_t)code, 4, 0, NULL);
 	sh->go = 1;
 	r = wait_done(3000) && sh->result == 1000 && drain() == 1;
-	ioctl(fd, CTFDBG_BP_SYNC);
 	sh->go = 1;
 	for (n = 0; sh->done < 2 && n < 3000; n++) usleep(1000);
 	n = drain();
-	CHECK(r && sh->result == 2000 && n == 1, "mprotect 改写代码后重装 (r=%d n=%d result=%d)", r, n, (int)sh->result);
+	CHECK(r && sh->result == 2000 && n == 1, "mprotect 改写代码后自动重装 (r=%d n=%d result=%d)", r, n, (int)sh->result);
 	sh->go = 1;
 	for (n = 0; sh->done < 3 && n < 3000; n++) usleep(1000);
-	CHECK(sh->done == 3 && sh->result == 2001 && WIFEXITED(sh->tid2) && WEXITSTATUS(sh->tid2) == 7,
+	CHECK(sh->done == 3 && drain() == 1 && sh->result == 2001 && WIFEXITED(sh->tid2) && WEXITSTATUS(sh->tid2) == 7,
 	      "fork 与 munmap (st=%x)", sh->tid2);
 	CHECK(!ioctl(fd, CTFDBG_BP_SYNC), "映射消失后 SYNC 无副作用");
 	del_all();

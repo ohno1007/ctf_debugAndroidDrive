@@ -372,7 +372,10 @@ static int cmd_bp(int pid, int argc, char **argv)
 	sigaction(SIGTERM, &sa, NULL);
 	if (ioctl(fd, CTFDBG_BP_ADD, &bp)) {
 		if (errno == ENOSPC)
-			fprintf(stderr, "硬件断点槽已用完\n");
+			fprintf(stderr, "断点槽已用完\n");
+		if (errno == EOPNOTSUPP && (bp.flags & CTFDBG_BPF_SHADOW))
+			fprintf(stderr, "此处不能用影子页断点(svc 等指令、大页或无 vDSO)，"
+				"可下在相邻指令或改用 hx\n");
 		die("BP_ADD");
 	}
 	if (bp.flags & CTFDBG_BPF_SHADOW)

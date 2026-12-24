@@ -121,7 +121,7 @@ int mem_maps(struct ctfdbg_maps *a)
 	while (done < a->count) {
 		u32 want = min_t(u32, a->count - done, MAPS_BATCH), n = 0;
 
-		if (mmap_read_lock_killable(mm)) {
+		if (sym_mmap_read_lock_killable(mm)) {
 			ret = -EINTR;
 			goto out;
 		}
@@ -160,7 +160,7 @@ int mem_mm(struct ctfdbg_mm *a)
 
 	if (IS_ERR(mm))
 		return PTR_ERR(mm);
-	if (mmap_read_lock_killable(mm)) {
+	if (sym_mmap_read_lock_killable(mm)) {
 		mmput(mm);
 		return -EINTR;
 	}
@@ -257,7 +257,7 @@ static int walk_user(struct mm_struct *mm, unsigned long va, struct walk *w,
 	struct page *orig;
 	int ret;
 
-	if (mmap_read_lock_killable(mm))
+	if (sym_mmap_read_lock_killable(mm))
 		return -EINTR;
 	vma = find_vma(mm, va);
 	if (!vma || va < vma->vm_start) {

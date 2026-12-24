@@ -13,7 +13,9 @@
 #include <linux/spinlock.h>
 #include <linux/task_work.h>
 #include <linux/version.h>
+#include <linux/kprobes.h>
 #include <linux/wait.h>
+#include <asm/debug-monitors.h>
 
 #include "ctfdbg_uapi.h"
 
@@ -22,6 +24,10 @@
 #endif
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
 #error "ctfdbg 需要 5.10 及以上内核 (GKI)"
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+struct break_hook { int unused; };	/* 该接口已被内核移除 */
 #endif
 
 #undef pr_fmt
@@ -60,11 +66,16 @@ int sym_bp_modify(struct perf_event *pe, struct perf_event_attr *attr);
 void sym_bp_unregister(struct perf_event *pe);
 int sym_task_work_add(struct task_struct *task, struct callback_head *work);
 void sym_sync_tasks(void);
+int sym_register_kprobe(struct kprobe *kp);
+void sym_unregister_kprobe(struct kprobe *kp);
+void sym_sync_icache(pte_t pte);
+int sym_mutex_lock_killable(struct mutex *lock);
+int sym_mmap_read_lock_killable(struct mm_struct *mm);
 bool sym_exists(const char *name);
 int sym_faultin(struct mm_struct *mm, unsigned long addr);
 long sym_copy_user_nofault(void *dst, const void __user *src, size_t n);
-void sym_step_enable(struct task_struct *task);
-void sym_step_disable(struct task_struct *task);
+bool sym_has_break_hook(void);
+void sym_break_hook(struct break_hook *hook, bool on);
 int sym_mn_register(struct mmu_notifier *mn, struct mm_struct *mm);
 void sym_mn_unregister(struct mmu_notifier *mn, struct mm_struct *mm);
 
@@ -92,6 +103,24 @@ void bp_report(struct session *s, const struct ctfdbg_bp *bp, u64 hit_addr,
 /* insn.c */
 u64 next_pc(struct pt_regs *regs, u32 insn);
 bool insn_emulate(struct pt_regs *regs, u32 insn);
+
+enum insn_kind {
+	INSN_EMULATE,		/* insn_emulate() 一定能处理 */
+	INSN_XOL,		/* 挪到槽位里执行，按 insn_plan 收尾 */
+	INSN_BRK,		/* 目标自己的 BRK */
+	INSN_REJECT,		/* 不支持 */
+};
+
+struct insn_plan {
+	u32 insn;		/* 放进槽位的指令 */
+	s8 scratch;		/* 执行后要还原的寄存器，-1 为无 */
+	bool auth;		/* scratch 中是校验后的跳转目标 */
+	bool link;		/* 跳转时写 x30 */
+	bool is_literal;	/* 执行前把 pc + literal 放进 scratch */
+	s64 literal;
+};
+
+enum insn_kind insn_plan(u32 insn, struct insn_plan *p);
 
 /* shadow.c */
 int shadow_add(struct session *s, struct ctfdbg_bp *a, struct mm_struct *mm);

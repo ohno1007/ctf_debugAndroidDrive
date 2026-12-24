@@ -33,4 +33,4 @@ run_one() {
 	fi
 }
 export -f run_one; export IMAGE W
-printf '%s\n' "$@" | xargs -P 3 -I{} bash -c 'run_one {}'
+printf '%s\n' "$@" | xargs -P 4 -I{} bash -c 'run_one {}'
