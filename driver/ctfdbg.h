@@ -101,7 +101,13 @@ void bp_report(struct session *s, const struct ctfdbg_bp *bp, u64 hit_addr,
 	       const bool *dead, struct pt_regs *regs);
 
 /* insn.c */
-bool insn_emulate(struct pt_regs *regs, u32 insn);
+bool insn_emulate_ex(struct pt_regs *regs, u32 insn, bool guard);
+static inline bool insn_emulate(struct pt_regs *regs, u32 insn)
+{
+	return insn_emulate_ex(regs, insn, false);
+}
+bool shadow_peek(u64 addr, void *buf, unsigned int size);
+bool shadow_watch_covers(u64 addr, unsigned int size, bool write);
 
 enum insn_kind {
 	INSN_EMULATE,		/* insn_emulate() 一定能处理 */

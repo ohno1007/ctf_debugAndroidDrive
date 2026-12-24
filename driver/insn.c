@@ -182,11 +182,24 @@ static bool shifted(u64 v, u32 type, u32 amount, bool sf, u64 *out)
 	return true;
 }
 
-static bool load(u64 addr, unsigned int size, bool sign, bool to64, u64 *out)
+/* guard: 会碰到观察点的访存不代劳，留给真正的指令去触发 */
+static bool store(bool g, u64 addr, const void *buf, unsigned int size)
+{
+	if (g && shadow_watch_covers(addr, size, true))
+		return false;
+	return !copy_to_user((void __user *)addr, buf, size);
+}
+
+static bool load_g(bool g, u64 addr, unsigned int size, bool sign, bool to64,
+		   u64 *out)
 {
 	u64 v = 0;
 
-	if (copy_from_user(&v, (void __user *)addr, size))
+	if (g && shadow_watch_covers(addr, size, false))
+		return false;
+	/* 装了影子页的代码页读原页，不必为此切换视图 */
+	if (!shadow_peek(addr, &v, size) &&
+	    copy_from_user(&v, (void __user *)addr, size))
 		return false;
 	if (sign) {
 		v = sign_extend64(v, size * 8 - 1);
@@ -202,7 +215,7 @@ static bool load(u64 addr, unsigned int size, bool sign, bool to64, u64 *out)
  * 此时应改用 XOL(访存失败时由真正的指令去触发该有的异常)。比 XOL 少陷入一次，
  * 所以尽量覆盖常见的整数指令；浮点/SIMD 和 PAC 不在此列。
  */
-bool insn_emulate(struct pt_regs *regs, u32 insn)
+bool insn_emulate_ex(struct pt_regs *regs, u32 insn, bool g)
 {
 	u32 rd = insn & 0x1f, rn = (insn >> 5) & 0x1f, rm = (insn >> 16) & 0x1f;
 	u32 rt2 = (insn >> 10) & 0x1f;
@@ -358,7 +371,7 @@ bool insn_emulate(struct pt_regs *regs, u32 insn)
 	if ((insn & 0xff000000) == 0x18000000 || (insn & 0xff000000) == 0x98000000 ||
 	    (insn & 0xff000000) == 0x58000000) {
 		addr = regs->pc + ((s64)sign_extend32(insn >> 5, 18) << 2);
-		if (!load(addr, insn >> 24 == 0x58 ? 8 : 4, insn >> 31, true, &val))
+		if (!load_g(g, addr, insn >> 24 == 0x58 ? 8 : 4, insn >> 31, true, &val))
 			return false;
 		set_reg(regs, rd, val);
 		goto done;
@@ -376,20 +389,20 @@ bool insn_emulate(struct pt_regs *regs, u32 insn)
 			return false;
 		addr = mode == 1 ? base : base + off;
 		if (insn & BIT(22)) {
-			if (rd == rt2 || !load(addr, sz, false, true, &a) ||
-			    !load(addr + sz, sz, false, true, &b))
+			if (rd == rt2 || !load_g(g, addr, sz, false, true, &a) ||
+			    !load_g(g, addr + sz, sz, false, true, &b))
 				return false;
 			set_reg(regs, rd, a);
 			set_reg(regs, rt2, b);
 		} else if (sf) {
 			u64 x[2] = { reg(regs, rd), reg(regs, rt2) };
 
-			if (copy_to_user((void __user *)addr, x, sizeof(x)))
+			if (!store(g, addr, x, sizeof(x)))
 				return false;
 		} else {
 			w[0] = reg(regs, rd);
 			w[1] = reg(regs, rt2);
-			if (copy_to_user((void __user *)addr, w, sizeof(w)))
+			if (!store(g, addr, w, sizeof(w)))
 				return false;
 		}
 		if (mode & 1)
@@ -435,10 +448,10 @@ bool insn_emulate(struct pt_regs *regs, u32 insn)
 		addr = post ? base : base + off;
 		if (!opc) {
 			val = reg(regs, rd);
-			if (copy_to_user((void __user *)addr, &val, 1 << size))
+			if (!store(g, addr, &val, 1 << size))
 				return false;
 		} else {
-			if (!load(addr, 1 << size, opc >= 2, opc == 2, &val))
+			if (!load_g(g, addr, 1 << size, opc >= 2, opc == 2, &val))
 				return false;
 			set_reg(regs, rd, val);
 		}

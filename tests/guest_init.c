@@ -1562,6 +1562,260 @@ static void test_timing(void)
 	reap(p);
 }
 
+/* ---- 目标自带的断点检测(按样本里的做法实现一遍)，带着断点跑都不应察觉 ---- */
+uint64_t det_data(void *lock, void *target);	/* 返回 20 轮里 STXR 失败的次数 */
+uint64_t det_exec(void *lock, void *fn);
+uint64_t llsc_inc(volatile uint64_t *p, uint64_t n);
+extern uint32_t llsc_mid[];
+asm(".text\n.balign 4\n.global det_data\n.type det_data,%function\n"
+"det_data:\n"
+"	mov x5, #20\n	mov x6, #0\n"
+"1:	ldxr w2, [x0]\n"
+"	ldr w3, [x1]\n"
+"	stxr w4, w2, [x0]\n"
+"	add x6, x6, x4\n	subs x5, x5, #1\n	b.ne 1b\n"
+"	mov x0, x6\n	ret\n"
+".global det_exec\n.type det_exec,%function\n"
+"det_exec:\n"
+"	mov x7, x30\n	mov x5, #20\n	mov x6, #0\n"
+"1:	ldxr x2, [x0]\n"
+"	blr x1\n"
+"	stxr w4, x2, [x0]\n"
+"	add x6, x6, x4\n	subs x5, x5, #1\n	b.ne 1b\n"
+"	mov x0, x6\n	ret x7\n"
+/* 普通的 LL/SC 自增；返回重试次数 */
+".global llsc_inc\n.type llsc_inc,%function\n.global llsc_mid\n"
+"llsc_inc:\n"
+"	mov x6, #0\n"
+"1:	ldxr x2, [x0]\n"
+"llsc_mid:\n"
+"	add x2, x2, #1\n"
+"	stxr w4, x2, [x0]\n"
+"	add x6, x6, x4\n"
+"	cbnz w4, 1b\n"
+"	subs x1, x1, #1\n	b.ne 1b\n"
+"	mov x0, x6\n	ret\n");
+
+static int det_mode;
+static uint32_t *dcode;
+static volatile uint64_t det_lock __attribute__((aligned(16)));
+static volatile uint32_t self_data __attribute__((aligned(16)));
+void self_nop(void);
+asm(".text\n.balign 4\n.global self_nop\n.type self_nop,%function\nself_nop:\n	nop\n	ret\n");
+static volatile int traps;
+static void on_selftrap(int s, siginfo_t *si, void *uc)
+{
+	traps++;
+	sh->tid2 = traps;
+	((ucontext_t *)uc)->uc_mcontext.pc += 4;
+}
+static void *thr_llsc(void *a)
+{
+	llsc_inc(&watched[1], 3000);
+	return NULL;
+}
+#ifndef NT_ARM_HW_BREAK
+#define NT_ARM_HW_BREAK 0x402
+#define NT_ARM_HW_WATCH 0x403
+#endif
+struct hwdbg { uint32_t dbg_info, pad; struct { uint64_t addr; uint32_t ctrl, pad; } dbg_regs[16]; };
+/* 样本的做法：短命子进程 ptrace 附加，读、写回读调试寄存器，再留下自检断点 */
+static int ptrace_probe(pid_t t)
+{
+	struct hwdbg st, st2;
+	struct iovec iov = { &st, sizeof(st) };
+	int bad = 0, st_;
+
+	if (ptrace(PTRACE_ATTACH, t, 0, 0)) return 1;
+	waitpid(t, &st_, __WALL);
+	for (int w = 0; w < 2; w++) {
+		int set = w ? NT_ARM_HW_WATCH : NT_ARM_HW_BREAK;
+
+		memset(&st, 0xff, sizeof(st));
+		iov.iov_base = &st; iov.iov_len = sizeof(st);
+		if (ptrace(PTRACE_GETREGSET, t, set, &iov)) return 2;
+		int n = st.dbg_info & 0xff;
+		for (int i = 0; i < n; i++)		/* 读取：应当全空 */
+			if (st.dbg_regs[i].addr || st.dbg_regs[i].ctrl) bad |= 4;
+		for (int i = 0; i < n; i++) {		/* 写满全部槽位再回读 */
+			st.dbg_regs[i].addr = w ? (uintptr_t)&self_data + 64 + 8 * i : (uintptr_t)main + 4 * i;
+			st.dbg_regs[i].ctrl = w ? 0x1f5 : 0x1e5;
+		}
+		iov.iov_len = 8 + 16 * n;
+		if (ptrace(PTRACE_SETREGSET, t, set, &iov)) bad |= errno == ENOSPC ? 8 : 16;
+		memset(&st2, 0, sizeof(st2));
+		iov.iov_base = &st2; iov.iov_len = sizeof(st2);
+		ptrace(PTRACE_GETREGSET, t, set, &iov);
+		for (int i = 0; i < n; i++)
+			if (st2.dbg_regs[i].addr != st.dbg_regs[i].addr || !(st2.dbg_regs[i].ctrl & 1)) bad |= 32;
+		/* 只留一个自检点 */
+		memset(&st.dbg_regs, 0, sizeof(st.dbg_regs));
+		st.dbg_regs[0].addr = w ? (uintptr_t)&self_data : (uintptr_t)self_nop;
+		st.dbg_regs[0].ctrl = w ? 0x1f5 : 0x1e5;
+		iov.iov_base = &st; iov.iov_len = 8 + 16 * n;
+		if (ptrace(PTRACE_SETREGSET, t, set, &iov)) bad |= 64;
+	}
+	ptrace(PTRACE_DETACH, t, 0, 0);
+	return bad;
+}
+static void child_detect(void)
+{
+	wait_go();
+	switch (det_mode) {
+	case 0:		/* 独占监视器，数据访问：目标地址上有观察点 */
+		sh->result = det_data((void *)&det_lock, (void *)&watched[0]);
+		break;
+	case 1:		/* 独占监视器，指令执行：目标处的 RET 上有断点 */
+		sh->result = det_exec((void *)&det_lock, dcode + 2);
+		break;
+	case 2:		/* 独占监视器，读一张下了断点的代码页 */
+		sh->result = det_data((void *)&det_lock, dcode + 2);
+		break;
+	case 3: {	/* 页表切换测量：同一页交替读和执行 */
+		uint64_t t[2][10][2], base[2] = { ~0ull, ~0ull }, hz;
+		int det = 0;
+
+		asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+		for (int pg_ = 1; pg_ >= 0; pg_--)	/* 第 1 页没有断点，取基线 */
+			for (int i = 0; i < 10; i++) {
+				uint32_t *ret = dcode + pg_ * 1024 + 2;
+				uint64_t a = cntvct();
+				uint32_t v = *(volatile uint32_t *)ret;
+				uint64_t b = cntvct();
+				((void (*)(void))ret)();
+				uint64_t c = cntvct();
+				if (v != 0xd65f03c0) sh->result |= 1ull << 32;
+				t[pg_][i][0] = b - a; t[pg_][i][1] = c - b;
+				if (pg_) for (int k = 0; k < 2; k++) if (t[1][i][k] < base[k]) base[k] = t[1][i][k];
+			}
+		for (int i = 0; i < 10; i++)
+			det += t[0][i][0] > 10 * base[0] && t[0][i][1] > 10 * base[1] &&
+			       t[0][i][0] * 2000000 > hz && t[0][i][1] * 2000000 > hz;
+		sh->result |= det;
+		sh->counter = ((uint64_t (*)(uint64_t))dcode)(1);	/* 断点还在 */
+		break;
+	}
+	case 4: {	/* 断点/观察点落在 LL/SC 序列里：不能死循环，也不能丢更新 */
+		pthread_t th[2];
+
+		watched[1] = 0;
+		for (int i = 0; i < 2; i++) pthread_create(&th[i], NULL, thr_llsc, NULL);
+		for (int i = 0; i < 2; i++) pthread_join(th[i], NULL);
+		sh->result = watched[1];
+		break;
+	}
+	case 5: {	/* 寄存器读取、写入回读、自检断点、TracerPid */
+		struct sigaction sa = { .sa_sigaction = on_selftrap, .sa_flags = SA_SIGINFO };
+		char l[128];
+		int st = 0, tracer = -1;
+		pid_t me = getpid(), h = fork();
+
+		if (!h) _exit(ptrace_probe(me));
+		waitpid(h, &st, 0);
+		sh->result = WEXITSTATUS(st);
+		sh->counter = 1;
+		sigaction(SIGTRAP, &sa, NULL);
+		self_nop();
+		self_data = 1;
+		if (traps != 2) sh->result |= 128;
+		sh->counter = 2;
+		FILE *f = fopen("/proc/self/status", "r");
+		while (fgets(l, sizeof(l), f)) sscanf(l, "TracerPid: %d", &tracer);
+		fclose(f);
+		if (tracer) sh->result |= 256;
+		for (int i = 0; i < 5; i++) { target_fn(i); watched[0] = i; }
+		break;
+	}
+	}
+	sh->done = 1;
+	for (;;) pause();
+}
+static int det_run(int mode, int ms, uint64_t *res)
+{
+	struct ctfdbg_event e;
+	int n = 0;
+
+	double end = now_s() + ms / 1000.0;
+
+	sh->go = 1;
+	while (!sh->done && now_s() < end)
+		if (next_event(&e, 1)) n++;
+	while (now_s() < end && next_event(&e, 30)) n++;
+	*res = sh->done ? sh->result : ~0ull;
+	return n;
+}
+static void test_detect(void)
+{
+	int saved = xflags;
+	uint64_t r;
+	pid_t p;
+	int n;
+
+	xflags = 0;
+	dcode = mkcode(7, 5);
+
+	det_mode = 0;
+	p = spawn(child_detect);
+	add_bp(p, CTFDBG_BP_R, (uintptr_t)&watched[0], 4, 0, NULL);
+	n = det_run(0, 3000, &r);
+	CHECK(n == 20 && r <= 1, "独占监视器检测(数据访问)：观察点命中 %d 次，STXR 失败 %lld/20", n, (long long)r);
+	del_all(); reap(p);
+
+	for (int k = 0; k < 2; k++) {
+		det_mode = 1;
+		p = spawn(child_detect);
+		add_bp(p, CTFDBG_BP_X, (uintptr_t)(dcode + 2), 4, k ? CTFDBG_BPF_SHADOW : 0, NULL);
+		n = det_run(1, 3000, &r);
+		CHECK(n == 20 && r <= 1, "[%s] 独占监视器检测(指令执行)：断点命中 %d 次，STXR 失败 %lld/20",
+		      k ? "影子页" : "硬件", n, (long long)r);
+		del_all(); reap(p);
+	}
+
+	det_mode = 2;
+	p = spawn(child_detect);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)dcode, 4, CTFDBG_BPF_SHADOW, NULL);
+	n = det_run(2, 3000, &r);
+	CHECK(!n && r <= 1, "独占监视器检测(读下了断点的代码页)：STXR 失败 %lld/20", (long long)r);
+	del_all(); reap(p);
+
+	det_mode = 3;
+	p = spawn(child_detect);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)dcode, 4, CTFDBG_BPF_SHADOW, NULL);
+	n = det_run(3, 3000, &r);
+	CHECK(n == 1 && r <= 1 && sh->counter == 8, "页表切换测量：读与执行交替 10 轮，判为异常 %lld 轮(阈值 6)，断点仍有效 (%d)",
+	      (long long)r, n);
+	del_all(); reap(p);
+
+	for (int k = 0; k < 4; k++) {
+		static const char *what[] = { "硬件断点在序列中间", "影子页断点在序列中间", "写观察点", "读写观察点" };
+
+		det_mode = 4;
+		p = spawn(child_detect);
+		if (k < 2) add_bp(p, CTFDBG_BP_X, (uintptr_t)llsc_mid, 4, k ? CTFDBG_BPF_SHADOW : 0, NULL);
+		else add_bp(p, k == 2 ? CTFDBG_BP_W : CTFDBG_BP_RW, (uintptr_t)&watched[1], 8, 0, NULL);
+		n = det_run(4, 60000, &r);
+		CHECK(r == 6000 && n >= 6000, "LL/SC 自增 2 线程各 3000 次，%s：结果 %lld，命中 %d", what[k], (long long)r, n);
+		del_all(); reap(p);
+	}
+
+	det_mode = 5;
+	p = spawn(child_detect);
+	n = det_run(5, 5000, &r);
+	CHECK(!r && !n, "对照：不下断点时同一套检测的结果 (%llx, 进度 %d, trap %d)", (unsigned long long)r, (int)sh->counter, sh->tid2);
+	reap(p);
+	p = spawn(child_detect);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL);
+	add_bp(p, CTFDBG_BP_W, (uintptr_t)&watched[0], 8, 0, NULL);
+	add_bp(p, CTFDBG_BP_X, (uintptr_t)target2, 4, CTFDBG_BPF_SHADOW, NULL);
+	n = det_run(5, 5000, &r);
+	CHECK(!r && n == 10, "ptrace 读调试寄存器为空、写满回读一致、自检断点照常收到 SIGTRAP、TracerPid 为 0 (结果 %llx，我们的命中 %d, 进度 %d/%llx)",
+	      (unsigned long long)r, n, (int)sh->counter, (unsigned long long)sh->result);
+	del_all(); reap(p);
+
+	munmap(dcode, 8192);
+	xflags = saved;
+}
+
 /* ---- 大页映射的代码 ---- */
 static uint32_t *hcode;
 static void child_thp(void)
@@ -2084,6 +2338,7 @@ int main(int argc, char **argv)
 		test_thp();
 		test_forkxol();
 		test_timing();
+		test_detect();
 		test_watch();
 		xflags = 0;
 		test_cli();

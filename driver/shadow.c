@@ -92,6 +92,8 @@ struct shadow_page {
 	struct page *shadow;		/* 非空表示已安装 */
 	pte_t orig_pte;
 	enum view view;
+	unsigned long rd_last;		/* 判断是不是在顺序扫描本页 */
+	int rd_run;
 };
 
 struct shadow_bp {
@@ -140,6 +142,7 @@ struct deferred {
 	unsigned long pc;
 	bool hit;			/* 命中断点；与 nr_watch 都为 0 时只需越过该指令 */
 	bool hw;			/* 由硬件执行断点触发 */
+	unsigned long rd_va;		/* 非零：读这一页缺页，代为执行读它的指令 */
 	u64 t0;				/* 供计时补偿 */
 	int nr_watch;			/* 同一次访问命中的观察点 */
 	struct {
@@ -711,21 +714,6 @@ static void report_watches(struct deferred *d, struct pt_regs *regs)
 	}
 }
 
-static bool has_watches(void)
-{
-	struct shadow_mm *sm;
-	struct shadow_bp *b;
-	bool ret = false;
-
-	spin_lock(&sh_lock);
-	sm = find_mm(current->mm);
-	if (sm)
-		list_for_each_entry(b, &sm->hwbps, node)
-			ret |= b->info.type != CTFDBG_BP_X;
-	spin_unlock(&sh_lock);
-	return ret;
-}
-
 /* 触发硬件断点或观察点的指令可能在任意代码页上 */
 static bool fetch_insn(unsigned long pc, u32 *insn)
 {
@@ -738,6 +726,309 @@ static bool fetch_insn(unsigned long pc, u32 *insn)
 		return false;
 	*insn = le32_to_cpu(v);
 	return true;
+}
+
+/* ---- 供 insn.c ---- */
+
+/* 整段落在一张已装影子页的代码页里时，从原页读出 */
+bool shadow_peek(u64 addr, void *buf, unsigned int size)
+{
+	struct shadow_page *sp;
+	bool ok = false;
+
+	addr = untagged_addr(addr);
+	if (offset_in_page(addr) + size > PAGE_SIZE)
+		return false;
+	spin_lock(&sh_lock);
+	sp = find_page_in(find_mm(current->mm), addr);
+	if (sp && sp->shadow) {
+		memcpy(buf, page_address(sp->orig) + offset_in_page(addr), size);
+		ok = true;
+	}
+	spin_unlock(&sh_lock);
+	return ok;
+}
+
+bool shadow_watch_covers(u64 addr, unsigned int size, bool write)
+{
+	u32 type = write ? CTFDBG_BP_W : CTFDBG_BP_R;
+	struct shadow_mm *sm;
+	struct shadow_bp *b;
+	bool ret = false;
+
+	addr = untagged_addr(addr);
+	spin_lock(&sh_lock);
+	sm = find_mm(current->mm);
+	if (sm)
+		list_for_each_entry(b, &sm->hwbps, node)
+			ret |= (b->info.type & type) &&
+			       addr < b->info.addr + b->info.len &&
+			       b->info.addr < addr + size;
+	spin_unlock(&sh_lock);
+	return ret;
+}
+
+static bool exec_bp_at(unsigned long pc)
+{
+	struct shadow_page *sp;
+	struct shadow_mm *sm;
+	struct shadow_bp *b;
+	bool ret = false;
+
+	spin_lock(&sh_lock);
+	sm = find_mm(current->mm);
+	sp = find_page_in(sm, pc);
+	if (sp)
+		list_for_each_entry(b, &sp->bps, node)
+			ret |= b->info.addr == pc;
+	if (sm)
+		list_for_each_entry(b, &sm->hwbps, node)
+			ret |= b->info.type == CTFDBG_BP_X && b->info.addr == pc;
+	spin_unlock(&sh_lock);
+	return ret;
+}
+
+/*
+ * ---- 独占访问序列 ----
+ *
+ * 任何一次陷入内核再返回都会清掉 CPU 的独占标记，所以断点、观察点或影子页缺页
+ * 落在 LDXR 和 STXR 之间时，随后的 STXR 必然失败：自旋锁会多转一圈，而断点就下在
+ * 这对指令上时会永远转下去，目标也能据此发现自己陷入过内核。
+ *
+ * 这里在越过触发的那条指令之后，接着在内核里把后面的指令模拟到 STXR，并用一次
+ * 比较交换完成它：内存里还是 LDXR 读到的值就写入并报告成功，否则照常报告失败。
+ * 中途遇到模拟不了的指令、别的断点或观察点就停下，剩下的交给 CPU(那次 STXR 会失败，
+ * 与不处理时一样)。
+ */
+struct excl {
+	u64 addr, val;
+	unsigned int size;
+};
+
+#define EXCL_BACK	16	/* 向前找 LDXR 的指令数 */
+#define EXCL_FWD	32	/* 向后模拟到 STXR 的指令数 */
+
+/* LDXR/LDAXR/STXR/STLXR，各宽度；不含成对的 */
+static bool is_excl(u32 insn)
+{
+	return (insn & 0x3fa00000) == 0x08000000;
+}
+
+/* 以上加 LDXP/STXP 和 CLREX */
+static bool is_excl_any(u32 insn)
+{
+	return (insn & 0x3f800000) == 0x08000000 ||
+	       (insn & 0xfffff0ff) == 0xd503305f;
+}
+
+static u64 xreg_sp(struct pt_regs *regs, u32 n)
+{
+	return n == 31 ? regs->sp : regs->regs[n];
+}
+
+static bool excl_read(u64 addr, unsigned int size, u64 *val)
+{
+	*val = 0;
+	return !(addr & (size - 1)) &&
+	       (shadow_peek(addr, val, size) ||
+		!copy_from_user(val, (void __user *)addr, size));
+}
+
+/*
+ * 从 from 往前找本线程刚执行过的 LDXR，并确认它读到的值还在寄存器和内存里。
+ * 中间的指令只要有任何一个寄存器字段与 LDXR 的目的寄存器相同，就当作它已被
+ * 改写(宁可认不出来，也不能拿改过的值去比)。
+ */
+static bool excl_find(struct pt_regs *regs, unsigned long from, struct excl *m)
+{
+	u32 insn, rt, used = 0;
+	int i;
+
+	for (i = 0; i < EXCL_BACK; i++, from -= 4) {
+		if (!fetch_insn(from, &insn))
+			return false;
+		if (is_excl(insn) && (insn & BIT(22)))
+			break;
+		used |= BIT(insn & 0x1f) | BIT((insn >> 5) & 0x1f) |
+			BIT((insn >> 10) & 0x1f) | BIT((insn >> 16) & 0x1f);
+		if ((insn & 0xfc000000) == 0x94000000)		/* BL */
+			used |= BIT(30);
+		/* 独占标记已经用掉，或者这里不是顺着执行下来的 */
+		if (is_excl_any(insn) ||
+		    (insn & 0xfffffc1f) == 0xd65f0000 ||	/* RET */
+		    (insn & 0xfffffc1f) == 0xd61f0000 ||	/* BR */
+		    (insn & 0xfc000000) == 0x14000000 ||	/* B */
+		    (insn & 0xffe0001f) == 0xd4000001)		/* SVC */
+			return false;
+	}
+	if (i == EXCL_BACK)
+		return false;
+	rt = insn & 0x1f;
+	if (rt != 31 && (used & BIT(rt)))
+		return false;
+	m->size = 1 << (insn >> 30);
+	m->addr = untagged_addr(xreg_sp(regs, (insn >> 5) & 0x1f));
+	return excl_read(m->addr, m->size, &m->val) &&
+	       (rt == 31 || regs->regs[rt] == m->val);
+}
+
+/* pc 是不是刚被 BL/BLR 调到的函数入口；是的话 x30 之前的代码就是紧挨着执行的 */
+static bool just_called(struct pt_regs *regs, unsigned long pc)
+{
+	unsigned long lr = regs->regs[30];
+	u32 insn;
+
+	if (!fetch_insn(lr - 4, &insn))
+		return false;
+	if ((insn & 0xfc000000) == 0x94000000)
+		return lr - 4 + ((s64)sign_extend32(insn, 25) << 2) == pc;
+	return (insn & 0xfffffc1f) == 0xd63f0000 &&
+	       regs->regs[(insn >> 5) & 0x1f] == pc;
+}
+
+/* 1: 已写入；0: 值变了；-1: 做不了 */
+static int excl_cas(struct excl *m, u64 new)
+{
+	struct shadow_page *sp;
+	struct page *page;
+	void *p;
+	bool ok;
+
+	spin_lock(&sh_lock);
+	sp = find_page_in(find_mm(current->mm), m->addr);
+	spin_unlock(&sh_lock);
+	if (sp || get_user_pages_fast(m->addr, 1, FOLL_WRITE, &page) != 1)
+		return -1;
+	p = page_address(page) + offset_in_page(m->addr);
+	switch (m->size) {
+	case 1:
+		ok = cmpxchg((u8 *)p, (u8)m->val, (u8)new) == (u8)m->val;
+		break;
+	case 2:
+		ok = cmpxchg((u16 *)p, (u16)m->val, (u16)new) == (u16)m->val;
+		break;
+	case 4:
+		ok = cmpxchg((u32 *)p, (u32)m->val, (u32)new) == (u32)m->val;
+		break;
+	default:
+		ok = cmpxchg((u64 *)p, m->val, new) == m->val;
+		break;
+	}
+	if (ok)
+		set_page_dirty_lock(page);
+	put_page(page);
+	return ok;
+}
+
+/* 代为执行的访存碰到了观察点：照常上报(可能停住) */
+static void watch_report(u64 addr, unsigned int size, bool write,
+			 struct pt_regs *regs)
+{
+	u32 type = write ? CTFDBG_BP_W : CTFDBG_BP_R;
+	struct shadow_bp *b, *next;
+	struct shadow_mm *sm;
+	u64 last = 0;
+
+	for (;;) {
+		next = NULL;
+		spin_lock(&sh_lock);
+		sm = find_mm(current->mm);
+		if (sm)
+			list_for_each_entry(b, &sm->hwbps, node)
+				if ((b->info.type & type) && b->serial > last &&
+				    addr < b->info.addr + b->info.len &&
+				    b->info.addr < addr + size &&
+				    (!next || b->serial < next->serial))
+					next = b;
+		if (next)
+			kref_get(&next->ref);
+		spin_unlock(&sh_lock);
+		if (!next)
+			return;
+		last = next->serial;
+		atomic64_inc(&next->hits);
+		if (bp_filter(&next->info, &next->skipped, regs)) {
+			atomic64_inc(&next->reported);
+			bp_report(next->s, &next->info, addr, &next->dead, regs);
+		}
+		kref_put(&next->ref, shadow_bp_free);
+	}
+}
+
+/*
+ * insn 是触发断点/观察点/缺页的那条指令，位于 regs->pc。返回 true 表示已经越过
+ * 它(可能还多走了几条)。watched: 它的观察点命中已上报。
+ *
+ * 找不到之前的 LDXR、或它读到的值已不在寄存器里时，无从判断 STXR 该不该成功。
+ * 此时若停在 STXR 上，就让它失败一次(架构允许无故失败)，再把目标自己的重试
+ * 模拟到下一次 STXR；否则序列里每一轮都陷入，STXR 永远成功不了。
+ */
+static bool excl_run(struct pt_regs *regs, u32 insn, bool watched)
+{
+	unsigned long pc0 = regs->pc;
+	bool valid = false, stepped = false;
+	struct excl m = { 0 };
+	int i, r;
+
+	if (!is_excl(insn) || !(insn & BIT(22))) {
+		/* 在本函数里，或者在调用者那边(触发点是被调函数) */
+		valid = excl_find(regs, pc0 - 4, &m) ||
+			(just_called(regs, pc0) &&
+			 excl_find(regs, regs->regs[30] - 8, &m));
+		if (!valid && !is_excl(insn))
+			return false;
+	}
+
+	for (i = 0; i < EXCL_FWD; i++) {
+		unsigned long pc = regs->pc;
+		bool seen = !i && watched;
+
+		if (i && (exec_bp_at(pc) || !fetch_insn(pc, &insn)))
+			break;
+		if (is_excl(insn)) {
+			u32 rt = insn & 0x1f, rs = (insn >> 16) & 0x1f;
+			unsigned int size = 1 << (insn >> 30);
+			bool ld = insn & BIT(22);
+			u64 addr = untagged_addr(xreg_sp(regs, (insn >> 5) & 0x1f));
+
+			if (addr & (size - 1))
+				break;
+			if (!seen) {
+				watch_report(addr, size, !ld, regs);
+				if (regs->pc != pc || fatal_signal_pending(current))
+					break;
+			}
+			r = 0;
+			if (ld) {
+				m.addr = addr;
+				m.size = size;
+				if (!excl_read(addr, size, &m.val))
+					break;
+				if (rt != 31)
+					regs->regs[rt] = m.val;
+				valid = true;
+			} else {
+				if (valid && addr == m.addr && size == m.size) {
+					r = excl_cas(&m, rt == 31 ? 0 : regs->regs[rt]);
+					if (r < 0)
+						break;
+				}
+				valid = false;
+				if (rs != 31)
+					regs->regs[rs] = !r;
+			}
+			regs->pc += 4;
+			regs->pstate &= ~PSR_BTYPE_MASK;
+			stepped = true;
+			if (r)
+				break;
+			continue;
+		}
+		if (is_excl_any(insn) || !insn_emulate_ex(regs, insn, !seen))
+			break;
+		stepped = true;
+	}
+	return stepped;
 }
 
 /* watched: 该指令的观察点命中已上报，执行时不要再触发 */
@@ -755,6 +1046,8 @@ static void step_over(struct pt_regs *regs, u32 insn, struct deferred *d,
 		add_hint(regs, XOL_REWOUND, watched);
 		return;
 	}
+	if (!d->in_signal && excl_run(regs, insn, watched))
+		return;
 
 	switch (insn_plan(insn, &plan)) {
 	case INSN_BRK:
@@ -771,8 +1064,7 @@ static void step_over(struct pt_regs *regs, u32 insn, struct deferred *d,
 		return;
 	case INSN_XOL:
 		/* 模拟访存是内核代劳，不会触发观察点 */
-		if (!(is_mem && (watched || has_watches())) &&
-		    insn_emulate(regs, insn))
+		if (!(is_mem && watched) && insn_emulate_ex(regs, insn, is_mem))
 			return;
 		/*
 		 * 正处于 get_signal() 内部时，随后可能建立信号帧，此时进槽位会让
@@ -814,9 +1106,19 @@ static void deferred_fn(struct callback_head *work)
 		}
 		/* 停住期间 pc 可能被 ptrace 改过；影子页卸下了就直接继续 */
 		if (regs->pc == d->pc && !fatal_signal_pending(current) &&
-		    (d->nr_watch || d->hw ? fetch_insn(d->pc, &insn) :
+		    (d->nr_watch || d->hw || d->rd_va ? fetch_insn(d->pc, &insn) :
 				   orig_insn(d->pc, &insn)))
 			step_over(regs, insn, d, watched);
+		/* 没能代为执行(或挪进了槽位)：换成数据视图让它自己读 */
+		if (d->rd_va && regs->pc == d->pc) {
+			struct shadow_page *sp;
+
+			spin_lock(&sh_lock);
+			sp = find_page_in(find_mm(current->mm), d->rd_va);
+			if (sp && sp->shadow && sp->view == VIEW_EXEC)
+				set_view(sp, VIEW_DATA);
+			spin_unlock(&sh_lock);
+		}
 	}
 	timing_leave(d->t0);
 	kfree(d);
@@ -940,6 +1242,7 @@ static bool handle_fault(struct mm_struct *mm, unsigned long addr,
 	struct shadow_page *sp;
 	bool handled = false, deferred = false;
 	u64 t0 = timing_enter();
+	struct deferred *d;
 
 	spin_lock(&sh_lock);
 	sp = find_page_in(find_mm(mm), untagged_addr(addr));
@@ -955,14 +1258,23 @@ static bool handle_fault(struct mm_struct *mm, unsigned long addr,
 		set_view(sp, VIEW_EXEC);
 	} else if (sp->view == VIEW_EXEC) {
 		/*
-		 * 代码读自己所在的页(字面量池、跳转表)时，两种视图都无法让这条
-		 * 指令执行完，要挪走执行。
+		 * 零星的读取(字面量池、跳转表、对个别指令的检查)由内核代为执行，
+		 * 视图不动，这样读和执行交替进行时不会来回切换页表。顺序读下去的
+		 * 是在整页扫描，换成数据视图让它直接读。在槽位里的指令已经是代劳
+		 * 不了的。
 		 */
+		addr = untagged_addr(addr);
+		sp->rd_run = addr > sp->rd_last ? sp->rd_run + 1 : 1;
+		sp->rd_last = addr;
+		d = NULL;
 		if ((flags & FAULT_FLAG_USER) && mm == current->mm &&
-		    (uregs->pc & PAGE_MASK) == sp->va)
-			deferred = defer(uregs->pc, false);
+		    sp->rd_run < 16 && !xol_at(uregs->pc))
+			d = defer(uregs->pc, false);
+		if (d)
+			d->rd_va = sp->va;
 		else
 			set_view(sp, VIEW_DATA);
+		deferred = d;
 	}
 out:
 	spin_unlock(&sh_lock);
