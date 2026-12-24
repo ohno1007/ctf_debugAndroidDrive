@@ -376,11 +376,16 @@ static int cmd_bp(int pid, int argc, char **argv)
 		if (errno == EOPNOTSUPP && (bp.flags & CTFDBG_BPF_SHADOW))
 			fprintf(stderr, "此处不能用影子页断点(svc 等指令、大页或无 vDSO)，"
 				"可下在相邻指令或改用 hx\n");
+		else if (errno == EOPNOTSUPP)
+			fprintf(stderr, "不支持该进程(32 位或无 vDSO)\n");
 		die("BP_ADD");
 	}
 	if (bp.flags & CTFDBG_BPF_SHADOW)
 		printf("bp%u exec(影子页) @ %llx，Ctrl-C 结束\n", bp.id,
 		       (ull)bp.addr);
+	else if (bp.type != CTFDBG_BP_X)
+		printf("bp%u %s @ %llx，长度 %u，作用于所有线程，Ctrl-C 结束\n",
+		       bp.id, type_str(bp.type), (ull)bp.addr, bp.len);
 	else
 		printf("bp%u %s(硬件) @ %llx，已装到 %u 个线程，Ctrl-C 结束\n",
 		       bp.id, type_str(bp.type), (ull)bp.addr, bp.threads);
@@ -391,7 +396,7 @@ static int cmd_bp(int pid, int argc, char **argv)
 
 		if (n < 0)
 			break;
-		/* 定期给新线程补装硬件断点、重装失效的影子页，事件密集时也不能停 */
+		/* 定期给新线程补装 perf 断点、重装失效的影子页，事件密集时也不能停 */
 		if (time_ms() - synced >= 200) {
 			synced = time_ms();
 			if (kill(pid, 0) && errno == ESRCH) {
@@ -426,7 +431,7 @@ static int usage(void)
 		"  ctfdbg dump  PID START END FILE          导出一段内存\n"
 		"  ctfdbg dumpso PID MODULE FILE            导出整个模块\n"
 		"  ctfdbg bp    PID x|hx|r|w|rw ADDR [-l LEN] [-s] [-n N]\n"
-		"               x 影子页执行断点  hx 硬件执行断点  r/w/rw 硬件观察点\n"
+		"               x 影子页执行断点  hx perf 硬件执行断点  r/w/rw 观察点\n"
 		"               -s 命中时停住线程  -n 命中 N 次后退出\n"
 		"ADDR 可写成 0x7a00001234 或 libfoo.so+0x1234\n");
 	return 2;

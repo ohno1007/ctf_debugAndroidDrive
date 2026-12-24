@@ -4,6 +4,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <linux/perf_event.h>
+#include <linux/hw_breakpoint.h>
+#include <sys/syscall.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -603,19 +606,6 @@ static void test_misc(void)
 	del_all();
 	reap(p);
 
-	/* 执行断点几乎占满时观察点仍须工作；完全占满则安装时就报错 */
-	p = spawn(child_calls);
-	for (i = 0; i < (int)inf.num_brps - 1; i++)
-		add_bp(p, CTFDBG_BP_X, 0x1000 + i * 4, 4, 0, 0);
-	r = add_bp(p, CTFDBG_BP_W, (uintptr_t)watched, 8, 0, 0);
-	int r2 = add_bp(p, CTFDBG_BP_W, (uintptr_t)watched, 8, 0, 0);
-	sh->go = 1;
-	wait_done(3000);
-	for (n = 0; next_event(&e, 0); n++) ;
-	CHECK(!r && r2 == -ENOSPC && n == 100, "断点槽占满时的观察点 (n=%d)", n);
-	del_all();
-	reap(p);
-
 	/* 反复安装/删除/杀进程，配合命中，找竞态 */
 race:
 	for (i = 0; i < 400; i++) {
@@ -1056,6 +1046,242 @@ static void test_shadow(void)
 	CHECK(add_bp(getpid(), CTFDBG_BP_X, (uintptr_t)target_fn, 4, 0, NULL) == -EINVAL, "拒绝调试自己");
 }
 
+/* ---- 观察点 ---- */
+/* x0 指向 128 字节对齐的缓冲区，观察 [x0, x0+8)；每条访存各触发一次 */
+uint64_t accesses(void *buf);
+extern uint32_t accesses_end[];
+asm(".text\n.arch armv8.3-a\n.balign 4\n.global accesses\naccesses:\n"
+"	mov x1, #0x1122\n	mov x9, x0\n"
+"	str x1, [x0]\n	ldr x2, [x0]\n	strb w1, [x0, #3]\n	ldrsh x3, [x0, #6]\n"
+"	stp x1, x2, [x0]\n	ldp x4, x5, [x0]\n"
+"	str x1, [x9], #8\n	ldr x6, [x9, #-8]!\n"
+"	fmov d0, x1\n	str q0, [x0]\n	ldr d1, [x0]\n	st1 {v0.16b}, [x9]\n	ldp q2, q3, [x0]\n"
+"	stlr x1, [x0]\n	ldar x7, [x0]\n"
+"	swpal x1, x2, [x0]\n	ldaddal x1, x3, [x0]\n	casal x2, x1, [x0]\n"
+"	ldxr x4, [x0]\n	clrex\n"
+"	dc zva, x0\n"
+"	str x5, [x0, #64]\n"		/* 不在范围内 */
+"	str x1, [x0]\n"
+"	ldr x10, [x0]\n"
+"	add x0, x10, x9\n	sub x0, x0, x9\n	add x0, x0, x3\n	add x0, x0, x2\n	ret\n"
+".global accesses_end\naccesses_end:\n");
+static uint8_t wbuf[256] __attribute__((aligned(128)));
+
+static void child_access(void)
+{
+	for (;;) {
+		wait_go();
+		memset(wbuf, 0x5a, sizeof(wbuf));
+		sh->result = accesses(wbuf);
+		sh->done = 1;
+	}
+}
+
+static int is_access(uint32_t i)		/* 上面用到的访存指令 */
+{
+	return (i & 0x0a000000) == 0x08000000 || (i & 0xffffffe0) == 0xd50b7420;
+}
+
+static void *thr_write(void *a)
+{
+	for (int i = 0; i < 1000; i++) __atomic_fetch_add((uint64_t *)watched, 1, 5);
+	return a;
+}
+static void child_wthreads(void)		/* 全部线程都在下断之后创建 */
+{
+	pthread_t t[8];
+
+	wait_go();
+	if (!fork()) { watched[0] = 1; _exit(0); }	/* 另一个进程，不应命中 */
+	for (int i = 0; i < 8; i++) pthread_create(&t[i], 0, thr_write, 0);
+	for (int i = 0; i < 8; i++) pthread_join(t[i], 0);
+	sh->result = *(volatile uint64_t *)watched;
+	sh->done = 1;
+	wait_go();
+	thr_write(0);
+	sh->done = 2;
+	for (;;) pause();
+}
+
+static void on_wsig(int s, siginfo_t *si, void *uc)
+{
+	uintptr_t pc = ((ucontext_t *)uc)->uc_mcontext.pc;
+
+	(void)s; (void)si;
+	sh->counter++;
+	if (pc >= vend - 4096 && pc < vend && !*(uint32_t *)pc) sh->result |= 2;
+	__atomic_fetch_add((uint64_t *)watched, 1, 5);
+}
+static void child_wsignal(void)
+{
+	struct sigaction sa = { .sa_sigaction = on_wsig, .sa_flags = SA_SIGINFO };
+	pid_t me = getpid();
+
+	vend = vdso_end();
+	sigaction(SIGUSR1, &sa, 0);
+	wait_go();
+	if (!fork()) {
+		while (!sh->done && getppid() == me) { kill(me, SIGUSR1); usleep(100); }
+		_exit(0);
+	}
+	for (int i = 0; i < 5; i++) thr_write(0);
+	signal(SIGUSR1, SIG_IGN);
+	sh->tid2 = *(volatile uint64_t *)watched;
+	sh->done = 1;
+	wait_go();
+	thr_write(0);
+	for (;;) pause();
+}
+
+/* 收事件直到目标做完，再让它触发一次以取回最终计数。返回命中总数 */
+static long count_hits(int ms)
+{
+	struct ctfdbg_event e = { 0 };
+	uint64_t s0 = 0;
+	long got = 0;
+
+	for (int i = 0; i < ms && !sh->done; i++)
+		while (next_event(&e, 1)) { if (!s0) s0 = e.seq + e.lost; got++; }
+	while (next_event(&e, 20)) { if (!s0) s0 = e.seq + e.lost; got++; }
+	if (!sh->done || !got) return -1;
+	sh->go = 1;
+	next_event(&e, 2000);
+	return e.seq + e.lost - s0;
+}
+
+static int perf_wp(pid_t p, volatile void *addr, int disabled)
+{
+	struct perf_event_attr a = {
+		.type = PERF_TYPE_BREAKPOINT, .size = sizeof(a),
+		.bp_type = HW_BREAKPOINT_W, .bp_addr = (uintptr_t)addr, .bp_len = 8,
+		.disabled = disabled, .exclude_kernel = 1, .exclude_hv = 1, .sample_period = 1 << 30,
+	};
+	return syscall(SYS_perf_event_open, &a, p, -1, -1, 0);
+}
+
+static void test_watch(void)
+{
+	struct ctfdbg_event e;
+	struct ctfdbg_info inf;
+	int i, n, m, r, ok, pf[32];
+	pid_t p;
+
+	/* 逐类访存指令：命中的 pc 依次等于每条访存指令，结果不变 */
+	memset(wbuf, 0x5a, sizeof(wbuf));
+	uint64_t want = accesses(wbuf);
+	int nacc = 0, len = accesses_end - (uint32_t *)accesses;
+	for (i = 0; i < len; i++) nacc += is_access(((uint32_t *)accesses)[i]);
+	p = spawn(child_access);
+	for (int t = 0; t < 3; t++) {
+		static const int types[] = { CTFDBG_BP_RW, CTFDBG_BP_W, CTFDBG_BP_R };
+		r = add_bp(p, types[t], (uintptr_t)wbuf, 8, 0, NULL);
+		sh->done = 0;
+		sh->go = 1;
+		ok = wait_done(3000);
+		uint32_t *pc = (uint32_t *)accesses;
+		for (n = 0; next_event(&e, 0); ) {
+			if (e.pc < (uintptr_t)accesses || e.pc >= (uintptr_t)accesses_end)
+				continue;	/* memset */
+			n++;
+			if (t) continue;
+			while (pc < accesses_end && (!is_access(*pc) || *pc == 0xf9002005)) pc++;
+			if (e.pc != (uintptr_t)pc || e.type != CTFDBG_BP_RW) {
+				printf("  期望 +%ld，实际 +%ld\n", (long)((char *)pc - (char *)accesses), (long)(e.pc - (uintptr_t)accesses));
+				ok = 0;
+			}
+			pc++;
+		}
+		/* 三个原子操作既读又写 */
+		static const char *nm[] = { "读写", "只写", "只读" };
+		int exp = t == 0 ? nacc - 1 : t == 1 ? 12 : 12;
+		CHECK(!r && ok && n == exp && sh->result == want, "观察点[%s] 覆盖各类访存指令 (n=%d/%d %d)", nm[t], n, exp, sh->result == want);
+		del_all();
+	}
+	reap(p);
+
+	p = spawn(child_wthreads);
+	watched[0] = 0;
+	r = add_bp(p, CTFDBG_BP_W, (uintptr_t)watched, 8, 0, NULL);
+	sh->go = 1;
+	long total = count_hits(20000);
+	CHECK(!r && total == 8000 && sh->result == 8000, "观察点自动覆盖新线程且不漏 (%ld/8000)", total);
+	del_all();
+	reap(p);
+
+	p = spawn(child_wsignal);
+	r = add_bp(p, CTFDBG_BP_W, (uintptr_t)watched, 8, 0, NULL);
+	sh->go = 1;
+	total = count_hits(20000);
+	long exp = 5000 + sh->counter;
+	CHECK(!r && total == exp && sh->tid2 == exp && !sh->result && sh->counter > 20,
+	      "信号打断 %d 次：观察点命中 %ld/%ld err=%d", (int)sh->counter, total, exp, (int)sh->result);
+	del_all();
+	reap(p);
+
+	/* 执行断点和观察点在同一条指令上 */
+	uint32_t *st = (uint32_t *)accesses + 2, *ld = st + 1;
+	for (int k = 0; k < 2; k++) {
+		uint32_t *at = k ? ld : st;
+		int x = 0, w = 0;
+		uint32_t bid = 0;
+		struct ctfdbg_bp b;
+		p = spawn(child_access);
+		r = add_bp(p, CTFDBG_BP_X, (uintptr_t)at, 4, CTFDBG_BPF_SHADOW, &b);
+		bid = b.id;
+		r |= add_bp(p, CTFDBG_BP_RW, (uintptr_t)wbuf, 8, 0, NULL);
+		sh->go = 1;
+		ok = wait_done(3000);
+		while (next_event(&e, 0)) {
+			if (e.pc != (uintptr_t)at) continue;
+			if (e.bp_id == bid) x++; else w++;
+		}
+		CHECK(!r && ok && x == 1 && w == 1 && sh->result == want, "断点与观察点在同一条%s指令上 (%d,%d)", k ? "读" : "写", x, w);
+		del_all();
+		reap(p);
+	}
+
+	/* 停住时访问尚未发生 */
+	p = spawn(child_calls);
+	r = add_bp(p, CTFDBG_BP_W, (uintptr_t)watched, 8, CTFDBG_BPF_STOP, NULL);
+	int32_t all = 0;
+	sh->go = 1;
+	for (i = 0, ok = 1; i < 3; i++) {
+		uint64_t v = 99;
+		ok &= next_event(&e, 2000) && e.stopped && e.hit_addr == (uintptr_t)watched;
+		rd(CTFDBG_READ_MEM, p, (uintptr_t)watched, &v, 8);
+		ok &= (uint8_t)v == (i ? i - 1 : (uint8_t)watched[0]);
+		ioctl(fd, CTFDBG_CONT, &all);
+	}
+	CHECK(!r && ok, "观察点停住时写入尚未发生");
+	del_all();
+	CHECK(wait_done(3000) && sh->counter == 100, "删除观察点会放行停住的线程");
+	reap(p);
+
+	/* 不占 perf 槽位；数量上限 */
+	ioctl(fd, CTFDBG_GET_INFO, &inf);
+	p = spawn(child_sleep);
+	for (n = 0; n < 32 && !(r = add_bp(p, CTFDBG_BP_W, (uintptr_t)wbuf + n * 8, 8, 0, NULL)); n++) ;
+	for (m = 0; m < 32 && (pf[m] = perf_wp(p, watched, 1)) >= 0; m++) ;
+	CHECK(n == (int)inf.num_wrps && r == -ENOSPC && m == n, "装满 %d 个观察点后，perf 槽位仍全部空闲 (%d)", n, m);
+	for (i = 0; i < m; i++) close(pf[i]);
+	del_all();
+	reap(p);
+
+	/* 与目标自己的 perf 观察点共存 */
+	p = spawn(child_calls);
+	int f = perf_wp(p, watched, 0);
+	r = add_bp(p, CTFDBG_BP_W, (uintptr_t)watched, 8, 0, NULL);
+	sh->go = 1;
+	ok = wait_done(5000);
+	for (n = 0; next_event(&e, 0); n++) ;
+	uint64_t cnt = 0;
+	ok &= read(f, &cnt, 8) == 8;
+	close(f);
+	CHECK(!r && ok && n == 100 && cnt == 100, "与 perf 观察点共存，互不影响 (%d,%d)", n, (int)cnt);
+	del_all();
+	reap(p);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "exec-child")) {
@@ -1099,6 +1325,7 @@ int main(int argc, char **argv)
 		test_threads();
 		test_misc();
 		test_shadow();
+		test_watch();
 		xflags = 0;
 		pid_t p = spawn(child_calls);
 		char s[16], a[32];

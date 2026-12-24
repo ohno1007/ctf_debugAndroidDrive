@@ -78,6 +78,9 @@ bool sym_has_break_hook(void);
 void sym_break_hook(struct break_hook *hook, bool on);
 int sym_mn_register(struct mmu_notifier *mn, struct mm_struct *mm);
 void sym_mn_unregister(struct mmu_notifier *mn, struct mm_struct *mm);
+struct perf_event **sym_wp_slots(void);
+int sym_num_wrps(void);
+void sym_debug_monitors(bool on);
 
 /* mem.c */
 bool pfn_is_ram(unsigned long pfn);
@@ -122,12 +125,46 @@ struct insn_plan {
 
 enum insn_kind insn_plan(u32 insn, struct insn_plan *p);
 
+/* watch.c */
+struct watch_hw {
+	struct list_head node;		/* wp_list */
+	struct mm_struct *mm;
+	struct perf_event *ev;		/* 占位事件，每 CPU 一个；未安装为 NULL */
+};
+
+struct watch_supp {
+	struct list_head node;		/* wp_supp */
+	struct task_struct *task;
+	bool on;
+	/* 一并停用的他人(目标自己)的观察点 */
+	int cpu;
+	struct perf_event *foreign[16];
+};
+
+int watch_hw_add(struct watch_hw *w, struct mm_struct *mm,
+		 const struct ctfdbg_bp *a);
+void watch_hw_del(struct watch_hw *w);
+void watch_hw_release(void);
+void watch_suppress(struct watch_supp *p, struct task_struct *task, bool on,
+		    unsigned long addr);
+
 /* shadow.c */
 int shadow_add(struct session *s, struct ctfdbg_bp *a, struct mm_struct *mm);
 int shadow_del(struct session *s, u32 id);
-void shadow_sync(struct session *s);
+void shadow_sync(void);
 void shadow_release(void);
 struct page *shadow_orig_page(struct mm_struct *mm, unsigned long va);
+
+void shadow_watch_hit(struct watch_hw *hw, unsigned long addr,
+		      struct pt_regs *regs);
+
+/* 仅用于 kprobe pre_handler：让被探测的函数不执行，直接返回 ret */
+static inline int skip_function(struct pt_regs *regs, unsigned long ret)
+{
+	regs->regs[0] = ret;
+	instruction_pointer_set(regs, regs->regs[30]);
+	return 1;
+}
 
 /* main.c */
 void session_put(struct session *s);

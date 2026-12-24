@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * 断点公共部分，以及硬件断点/观察点。影子页断点见 shadow.c。
+ * 断点公共部分，以及 perf 硬件执行断点(hx)。影子页断点和观察点见 shadow.c。
  *
  * arm64 的 perf 断点一旦使用自定义回调，内核就不再自动单步越过它，直接返回会
  * 在同一条指令上无限触发。处理流程：
  *
  *   on_hit()   调试异常上下文，只挂一个 task_work
- *   on_work()  目标线程返回用户态之前、可睡眠：记录事件、按需停住，然后在
- *              "下一条指令"上设执行断点并放行
- *   on_hit()/on_work() 再次触发时恢复原断点
- *
- * 执行断点直接移动自身地址。观察点则停用自身，改用安装时预留的 step 执行断点：
- * 不能原地切换类型，因为内核切换类型时槽位记账有竞态(6.x 会 WARN)，而且执行
- * 断点槽用满时会在命中之后才失败。
+ *   on_work()  目标线程返回用户态之前、可睡眠：记录事件、按需停住，然后把断点
+ *              移到"下一条指令"并放行
+ *   on_hit()/on_work() 再次触发时移回原地址
  *
  * 断点按线程安装，移动期间不影响其他线程。
  */
@@ -48,14 +44,12 @@ struct tbp {
 	struct perf_event_attr attr;	/* 原始断点 */
 	u32 id, type, flags;
 
-	struct mutex lock;		/* 保护 pe、step 和 stepping */
+	struct mutex lock;		/* 保护 pe 和 stepping */
 	struct perf_event *pe;		/* 移除后为 NULL */
-	struct perf_event *step;	/* 仅观察点使用 */
 	bool stepping;			/* 正在越过触发指令 */
 
 	struct callback_head work;
 	atomic_t queued;
-	u64 hit_addr;
 	bool dead;			/* 已移除，停住的线程应放行 */
 };
 
@@ -97,8 +91,6 @@ static void on_hit(struct perf_event *pe, struct perf_sample_data *data,
 
 	if (atomic_xchg(&t->queued, 1))
 		return;
-	t->hit_addr = pe->attr.bp_type == HW_BREAKPOINT_X ?
-			regs->pc : counter_arch_bp(pe)->trigger;
 	kref_get(&t->ref);
 	bp_work_begin();
 	if (sym_task_work_add(current, &t->work)) {
@@ -151,67 +143,26 @@ void bp_report(struct session *s, const struct ctfdbg_bp *bp, u64 hit_addr,
 	spin_unlock(&s->stop_lock);
 }
 
-static int move_exec(struct perf_event *pe, u64 addr, bool enable)
-{
-	struct perf_event_attr attr;
-
-	hw_breakpoint_init(&attr);
-	attr.bp_addr = addr;
-	attr.bp_type = HW_BREAKPOINT_X;
-	attr.bp_len = HW_BREAKPOINT_LEN_4;
-	attr.disabled = !enable;
-	return sym_bp_modify(pe, &attr);
-}
-
-static int enable_orig(struct tbp *t, bool enable)
+static int move_bp(struct tbp *t, u64 addr, bool enable)
 {
 	struct perf_event_attr attr = t->attr;
 
+	attr.bp_addr = addr;
 	attr.disabled = !enable;
 	return sym_bp_modify(t->pe, &attr);
 }
 
-static void tbp_disable(struct tbp *t)
-{
-	enable_orig(t, false);
-	if (t->step)
-		move_exec(t->step, 0, false);
-}
-
 /* 失败时停用断点，保证目标不会卡死在同一条指令上 */
-static void step_begin(struct tbp *t, u64 next)
+static bool move_or_disable(struct tbp *t, u64 addr)
 {
-	int ret;
+	int ret = move_bp(t, addr, true);
 
-	if (t->step) {
-		ret = enable_orig(t, false);
-		if (!ret)
-			ret = move_exec(t->step, next, true);
-	} else {
-		ret = move_exec(t->pe, next, true);
-	}
-	t->stepping = !ret;
-	if (ret) {
-		tbp_disable(t);
-		pr_warn_ratelimited("bp %u disabled on tid %d: %d\n", t->id,
-				    task_pid_nr(current), ret);
-	}
-}
-
-static void step_end(struct tbp *t)
-{
-	int ret = 0;
-
-	t->stepping = false;
-	if (t->step)
-		ret = move_exec(t->step, 0, false);
 	if (!ret)
-		ret = enable_orig(t, true);
-	if (ret) {
-		tbp_disable(t);
-		pr_warn_ratelimited("bp %u disabled on tid %d: %d\n", t->id,
-				    task_pid_nr(current), ret);
-	}
+		return true;
+	move_bp(t, t->attr.bp_addr, false);
+	pr_warn_ratelimited("bp %u disabled on tid %d: %d\n", t->id,
+			    task_pid_nr(current), ret);
+	return false;
 }
 
 static void on_work(struct callback_head *work)
@@ -227,16 +178,17 @@ static void on_work(struct callback_head *work)
 	if (!t->pe)
 		goto unlock;
 	if (current->mm != t->mm) {		/* execve 之后地址已无意义 */
-		tbp_disable(t);
+		move_bp(t, t->attr.bp_addr, false);
 		goto unlock;
 	}
 	if (t->stepping) {
-		step_end(t);
+		t->stepping = false;
+		move_or_disable(t, t->attr.bp_addr);
 		goto unlock;
 	}
 	mutex_unlock(&t->lock);
 
-	bp_report(t->s, &info, t->hit_addr, &t->dead, regs);
+	bp_report(t->s, &info, regs->pc, &t->dead, regs);
 
 	/* 停住期间寄存器可能被 ptrace 改过，所以现在才取指计算 */
 	if (get_user(insn, (__le32 __user *)regs->pc) &&
@@ -245,7 +197,7 @@ static void on_work(struct callback_head *work)
 
 	mutex_lock(&t->lock);
 	if (t->pe)
-		step_begin(t, next_pc(regs, le32_to_cpu(insn)));
+		t->stepping = move_or_disable(t, next_pc(regs, le32_to_cpu(insn)));
 unlock:
 	mutex_unlock(&t->lock);
 	kref_put(&t->ref, tbp_free);
@@ -268,9 +220,6 @@ static void tbp_remove(struct tbp *t)
 	mutex_lock(&t->lock);
 	sym_bp_unregister(t->pe);	/* 返回后 on_hit 不会再运行 */
 	t->pe = NULL;
-	if (t->step)
-		sym_bp_unregister(t->step);
-	t->step = NULL;
 	mutex_unlock(&t->lock);
 	WRITE_ONCE(t->dead, true);
 	wake_up_all(&t->s->stopq);
@@ -280,7 +229,6 @@ static void tbp_remove(struct tbp *t)
 static int tbp_add(struct session *s, struct bp *b, struct task_struct *task)
 {
 	struct tbp *t = kzalloc(sizeof(*t), GFP_KERNEL);
-	struct perf_event_attr sa;
 	struct perf_event *pe;
 
 	if (!t)
@@ -301,24 +249,9 @@ static int tbp_add(struct session *s, struct bp *b, struct task_struct *task)
 
 	/* 注册后可能立刻命中，持锁让 on_work 等到 pe 赋值完成 */
 	mutex_lock(&t->lock);
-	if (t->type != CTFDBG_BP_X) {
-		hw_breakpoint_init(&sa);
-		sa.bp_type = HW_BREAKPOINT_X;
-		sa.bp_len = HW_BREAKPOINT_LEN_4;
-		sa.disabled = 1;
-		pe = sym_bp_register(&sa, on_hit, t, task);
-		if (IS_ERR(pe))
-			goto unlock;
-		t->step = pe;
-	}
 	pe = sym_bp_register(&t->attr, on_hit, t, task);
-	if (!IS_ERR(pe)) {
+	if (!IS_ERR(pe))
 		t->pe = pe;
-	} else if (t->step) {
-		sym_bp_unregister(t->step);
-		t->step = NULL;
-	}
-unlock:
 	mutex_unlock(&t->lock);
 	if (IS_ERR(pe)) {
 		kref_put(&t->ref, tbp_free);
@@ -385,28 +318,20 @@ static void bp_free(struct bp *b)
 	kfree(b);
 }
 
-static int make_attr(struct ctfdbg_bp *a, struct perf_event_attr *attr)
+/* 检查参数，并去掉地址上的标签 */
+static int check_args(struct ctfdbg_bp *a)
 {
-	hw_breakpoint_init(attr);
-	attr->bp_addr = untagged_addr(a->addr);
-	if (attr->bp_addr >= TASK_SIZE_64)
+	if (a->flags & ~(CTFDBG_BPF_STOP | CTFDBG_BPF_SHADOW))
+		return -EINVAL;
+	a->addr = untagged_addr(a->addr);
+	if (a->addr >= TASK_SIZE_64)
 		return -EINVAL;		/* 只允许用户态地址 */
-
-	if (a->type == CTFDBG_BP_X) {
-		if (attr->bp_addr & 3)
-			return -EINVAL;
-		attr->bp_type = HW_BREAKPOINT_X;
-		attr->bp_len = HW_BREAKPOINT_LEN_4;
-		return 0;
-	}
-	if (!a->type || (a->type & ~CTFDBG_BP_RW))
+	if (a->type == CTFDBG_BP_X)
+		return a->addr & 3 ? -EINVAL : 0;
+	if (!a->type || (a->type & ~CTFDBG_BP_RW) ||
+	    (a->flags & CTFDBG_BPF_SHADOW))
 		return -EINVAL;
-	if (!a->len || (attr->bp_addr & 7) + a->len > 8)
-		return -EINVAL;
-	attr->bp_type = (a->type & CTFDBG_BP_R ? HW_BREAKPOINT_R : 0) |
-			(a->type & CTFDBG_BP_W ? HW_BREAKPOINT_W : 0);
-	attr->bp_len = a->len;
-	return 0;
+	return !a->len || a->len > 8 || (a->addr & 7) + a->len > 8 ? -EINVAL : 0;
 }
 
 int bp_add(struct session *s, struct ctfdbg_bp *a)
@@ -417,19 +342,19 @@ int bp_add(struct session *s, struct ctfdbg_bp *a)
 	struct bp *b;
 	int ret;
 
-	if (a->flags & ~(CTFDBG_BPF_STOP | CTFDBG_BPF_SHADOW))
-		return -EINVAL;
-	if ((a->flags & CTFDBG_BPF_SHADOW) && a->type != CTFDBG_BP_X)
-		return -EINVAL;
+	ret = check_args(a);
+	if (ret)
+		return ret;
 	b = kzalloc(sizeof(*b), GFP_KERNEL);
 	if (!b)
 		return -ENOMEM;
 	INIT_LIST_HEAD(&b->threads);
 	b->type = a->type;
 	b->flags = a->flags;
-	ret = make_attr(a, &b->attr);
-	if (ret)
-		goto err_free;
+	hw_breakpoint_init(&b->attr);
+	b->attr.bp_addr = a->addr;
+	b->attr.bp_type = HW_BREAKPOINT_X;
+	b->attr.bp_len = HW_BREAKPOINT_LEN_4;
 
 	ret = -ESRCH;
 	task = task_get_by_pid(a->pid);
@@ -449,16 +374,15 @@ int bp_add(struct session *s, struct ctfdbg_bp *a)
 	if (test_tsk_thread_flag(task, TIF_32BIT))
 		goto err_mm;
 #endif
-	if (a->flags & CTFDBG_BPF_SHADOW) {
+	if (a->type != CTFDBG_BP_X || (a->flags & CTFDBG_BPF_SHADOW)) {
 		mutex_lock(&s->lock);
 		a->id = s->next_id + 1;
-		a->addr = b->attr.bp_addr;
 		a->threads = 0;
 		ret = shadow_add(s, a, b->mm);
 		if (!ret)
 			s->next_id++;
 		mutex_unlock(&s->lock);
-		goto err_mm;		/* b 只用于参数检查 */
+		goto err_mm;		/* b 只用于 perf 断点 */
 	}
 	rcu_read_lock();
 	b->leader = task->group_leader;
@@ -526,7 +450,7 @@ int bp_sync(struct session *s)
 		if (err)
 			ret = err;
 	}
-	shadow_sync(s);
+	shadow_sync();
 	mutex_unlock(&s->lock);
 	return ret;
 }

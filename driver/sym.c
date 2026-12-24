@@ -5,6 +5,7 @@
  * (android13-5.10 的列表里没有 register_kprobe，但各版本都有 register_kretprobe)。
  * 调用处标 __nocfi：老内核(5.10/5.15)的 CFI 不认可这样得到的函数指针。
  */
+#include <linux/hw_breakpoint.h>
 #include <linux/kprobes.h>
 #include <linux/module.h>
 #include <linux/rcupdate.h>
@@ -28,6 +29,11 @@ static void (*p_hook_on)(struct break_hook *);
 static void (*p_hook_off)(struct break_hook *);
 static int (*p_mn_reg)(struct mmu_notifier *, struct mm_struct *);
 static void (*p_mn_unreg)(struct mmu_notifier *, struct mm_struct *);
+static struct perf_event * __percpu *p_wp_slots;
+static int (*p_bp_slots)(int type);
+static void (*p_dbg_on)(enum dbg_active_el);
+static void (*p_dbg_off)(enum dbg_active_el);
+static int num_wrps;
 static int (*p_kp_reg)(struct kprobe *);
 static void (*p_kp_unreg)(struct kprobe *);
 static void (*p_sync_icache)(pte_t);
@@ -75,12 +81,18 @@ int __nocfi sym_init(void)
 	    find("copy_from_user_nofault", &p_copy_user) ||
 	    find("mmu_notifier_register", &p_mn_reg) ||
 	    find("mmu_notifier_unregister", &p_mn_unreg) ||
+	    find("wp_on_reg", &p_wp_slots) ||
+	    find("hw_breakpoint_slots", &p_bp_slots) ||
+	    find("enable_debug_monitors", &p_dbg_on) ||
+	    find("disable_debug_monitors", &p_dbg_off) ||
 	    find("register_kprobe", &p_kp_reg) ||
 	    find("unregister_kprobe", &p_kp_unreg) ||
 	    find("__sync_icache_dcache", &p_sync_icache) ||
 	    find("mutex_lock_killable", &p_mutex_killable) ||
 	    find("down_read_killable", &p_down_read_killable))
 		return -ENOENT;
+
+	num_wrps = p_bp_slots(TYPE_DATA);
 
 	/* 可选：没有 CONFIG_TASKS_RCU 时不存在 */
 	p_sync_tasks = (void *)p_lookup("synchronize_rcu_tasks");
@@ -192,4 +204,24 @@ int __nocfi sym_mutex_lock_killable(struct mutex *lock)
 int __nocfi sym_mmap_read_lock_killable(struct mm_struct *mm)
 {
 	return p_down_read_killable(&mm->mmap_lock);
+}
+
+/* 本 CPU 的观察点寄存器登记表，调用者须关抢占 */
+struct perf_event **sym_wp_slots(void)
+{
+	return this_cpu_ptr(p_wp_slots);
+}
+
+int sym_num_wrps(void)
+{
+	return num_wrps;
+}
+
+/* 每 CPU 引用计数，调用者须关抢占 */
+void __nocfi sym_debug_monitors(bool on)
+{
+	if (on)
+		p_dbg_on(DBG_ACTIVE_EL0);
+	else
+		p_dbg_off(DBG_ACTIVE_EL0);
 }
